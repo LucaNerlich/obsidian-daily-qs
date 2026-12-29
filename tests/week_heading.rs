@@ -1,47 +1,21 @@
-#![cfg(unix)]
-
 //! `week --heading` must count the same todos the day view shows (#62).
 //!
 //! The week strip and the panel read the same note, so with a configured
 //! `todoHeading` an unfiltered strip reports checkboxes the day view hides and
 //! the two disagree on screen.
 
-use std::fs;
-use std::process::{Command, Stdio};
+mod common;
 
-struct Vault(std::path::PathBuf);
-
-impl Drop for Vault {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
-
-fn temp_vault(name: &str) -> Vault {
-    let dir = std::env::temp_dir().join(format!(
-        "obsidian-week-heading-{}-{}",
-        name,
-        std::process::id()
-    ));
-    let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(dir.join(".obsidian")).unwrap();
-    fs::write(
-        dir.join(".obsidian/daily-notes.json"),
-        r#"{"folder":"dailies","format":"YYYY-MM-DD"}"#,
-    )
-    .unwrap();
-    Vault(dir)
-}
+use common::{Dir, ok};
 
 /// 2026-10-14 is a Wednesday; the week runs Mon 12th – Sun 18th.
 const WEDNESDAY: &str = "2026-10-14";
 
-fn write_note(vault: &Vault) {
-    let note = vault.0.join("dailies").join(format!("{WEDNESDAY}.md"));
-    fs::create_dir_all(note.parent().unwrap()).unwrap();
-    fs::write(
-        &note,
-        format!(
+fn temp_vault() -> Dir {
+    let vault = Dir::vault("dailies");
+    vault.write(
+        &format!("dailies/{WEDNESDAY}.md"),
+        &format!(
             "# {WEDNESDAY}\n\n\
              ## Todos\n\
              - [ ] ship the plugin\n\
@@ -50,24 +24,12 @@ fn write_note(vault: &Vault) {
              - [ ] something from the journal\n\
              - [ ] another journal line\n"
         ),
-    )
-    .unwrap();
+    );
+    vault
 }
 
-fn run(vault: &Vault, args: &[&str]) -> serde_json::Value {
-    let out = Command::new(env!("CARGO_BIN_EXE_obsidian-daily-qs"))
-        .args(["--vault", vault.0.to_str().unwrap()])
-        .args(args)
-        .stdin(Stdio::null())
-        .output()
-        .unwrap();
-    assert!(
-        out.status.success(),
-        "stderr={} stdout={}",
-        String::from_utf8_lossy(&out.stderr),
-        String::from_utf8_lossy(&out.stdout)
-    );
-    serde_json::from_slice(&out.stdout).unwrap()
+fn run(vault: &Dir, args: &[&str]) -> serde_json::Value {
+    ok(&mut vault.cli(args), None)
 }
 
 fn day<'a>(week: &'a serde_json::Value, date: &str) -> &'a serde_json::Value {
@@ -81,8 +43,7 @@ fn day<'a>(week: &'a serde_json::Value, date: &str) -> &'a serde_json::Value {
 
 #[test]
 fn week_counts_only_the_configured_heading() {
-    let vault = temp_vault("filtered");
-    write_note(&vault);
+    let vault = temp_vault();
 
     let week = run(&vault, &["week", "--date", WEDNESDAY, "--heading", "Todos"]);
     let wed = day(&week, WEDNESDAY);
@@ -101,8 +62,7 @@ fn week_counts_only_the_configured_heading() {
 
 #[test]
 fn the_week_matches_the_day_view_it_sits_next_to() {
-    let vault = temp_vault("parity");
-    write_note(&vault);
+    let vault = temp_vault();
 
     let day_view = run(
         &vault,
@@ -116,8 +76,7 @@ fn the_week_matches_the_day_view_it_sits_next_to() {
 
 #[test]
 fn without_a_heading_the_week_still_counts_every_checkbox() {
-    let vault = temp_vault("unfiltered");
-    write_note(&vault);
+    let vault = temp_vault();
 
     let week = run(&vault, &["week", "--date", WEDNESDAY]);
     let wed = day(&week, WEDNESDAY);

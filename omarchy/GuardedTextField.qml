@@ -25,7 +25,6 @@ TextField {
   property var redoSteps: []
   property int typedTo: -1
   property bool ownEdit: false
-  property string pasteError: ""
 
   readonly property int pasteLimitBytes: 65536
 
@@ -33,8 +32,6 @@ TextField {
   property int _pasteStart: 0
   property int _pasteEnd: 0
   property bool _pastePrimary: false
-
-  signal pasteRefused(string reason)
 
   onTextChanged: {
     if (!ownEdit) {
@@ -102,15 +99,9 @@ TextField {
     return bytes
   }
 
-  function refusePaste(reason) {
-    pasteError = reason
-    pasteRefused(reason)
-  }
-
   function pasteBounded(primary) {
     if (!activeFocus || boundedPaste.running)
       return
-    pasteError = ""
     _pasteSnapshot = text
     _pasteStart = selectionStart
     _pasteEnd = selectionEnd
@@ -125,21 +116,12 @@ TextField {
     if (!root.activeFocus || root.text !== root._pasteSnapshot
         || root.selectionStart !== root._pasteStart || root.selectionEnd !== root._pasteEnd)
       return
-    if (status === "124") {
-      refusePaste("Clipboard did not answer within 2 seconds")
-      return
-    }
-    if (status === "127") {
-      refusePaste("wl-paste (wl-clipboard) is required to paste")
-      return
-    }
-    if (content === "")
+    // Refuse a timed-out or missing wl-paste, and anything over the limits.
+    if (status === "124" || status === "127" || content === "")
       return
     if (utf8Length(content) > pasteLimitBytes
-        || content.length > maximumLength - (text.length - (_pasteEnd - _pasteStart))) {
-      refusePaste("Clipboard text is too long for this field")
+        || content.length > maximumLength - (text.length - (_pasteEnd - _pasteStart)))
       return
-    }
     replaceRange(_pasteStart, _pasteEnd, content, false)
   }
 

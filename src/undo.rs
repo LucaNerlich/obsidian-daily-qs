@@ -76,7 +76,6 @@ fn cache_dir(
 
 /// Create a directory tree owner-only (0700) on Unix. The undo file itself is
 /// already created 0600; this keeps the directory that holds it private too.
-#[cfg(unix)]
 fn create_private_dir(dir: &Path) -> std::io::Result<()> {
     use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
     fs::DirBuilder::new()
@@ -90,11 +89,6 @@ fn create_private_dir(dir: &Path) -> std::io::Result<()> {
     // Tighten the leaf only, never recursively, so `~/.cache` itself is left
     // alone; a foreign-owned directory now fails with a clear `EPERM`.
     fs::set_permissions(dir, fs::Permissions::from_mode(0o700))
-}
-
-#[cfg(not(unix))]
-fn create_private_dir(dir: &Path) -> std::io::Result<()> {
-    fs::create_dir_all(dir)
 }
 
 pub fn record_before(
@@ -176,9 +170,7 @@ pub fn record_before_multi_to(
     Ok(())
 }
 
-/// Create the undo file owner-only (0600) on Unix. On other platforms the
-/// `fs::OpenOptions::mode` call is unavailable and the default umask applies.
-#[cfg(unix)]
+/// Create the undo file owner-only (0600).
 fn write_undo_file(dest: &Path, json: &str) -> std::io::Result<()> {
     use std::io::Write;
     use std::os::unix::fs::OpenOptionsExt;
@@ -207,16 +199,10 @@ fn write_undo_file(dest: &Path, json: &str) -> std::io::Result<()> {
         .and_then(|mut f| f.write_all(json.as_bytes()))
 }
 
-#[cfg(not(unix))]
-fn write_undo_file(dest: &Path, json: &str) -> std::io::Result<()> {
-    fs::write(dest, json)
-}
-
 /// Lock down the undo file's permissions to owner-only on Unix. `write_undo_file`
 /// creates the file 0600, but an existing undo file from a previous version (or a
 /// reused path) may be 0644 — `set_permissions` ensures the restriction regardless
 /// of how the file was created.
-#[cfg(unix)]
 fn restrict_undo_permissions(dest: &Path) -> std::io::Result<()> {
     use std::os::unix::fs::PermissionsExt;
     fs::set_permissions(dest, fs::Permissions::from_mode(0o600))
@@ -230,27 +216,12 @@ fn path_inside_vault(vault_root: &Path, path: &Path) -> bool {
     let Ok(root) = vault_root.canonicalize() else {
         return false;
     };
-    // The file itself may be the path to delete; fall back to its parent and
-    // then to the nearest existing ancestor for canonicalization.
-    if let Ok(real) = path.canonicalize() {
-        return real.starts_with(&root);
-    }
-    let mut anchor = path.parent();
-    while let Some(a) = anchor {
-        if a.exists() {
-            return a
-                .canonicalize()
-                .map(|real| real.starts_with(&root))
-                .unwrap_or(false);
-        }
-        anchor = a.parent();
-    }
-    false
-}
-
-#[cfg(not(unix))]
-fn restrict_undo_permissions(_dest: &Path) -> std::io::Result<()> {
-    Ok(())
+    // The file itself may be the path to delete; fall back to the nearest
+    // existing ancestor for canonicalization.
+    path.ancestors()
+        .find(|a| a.exists())
+        .and_then(|a| a.canonicalize().ok())
+        .is_some_and(|real| real.starts_with(&root))
 }
 
 /// Drop any pending undo record (used when a multi-note mutation fails after
@@ -278,46 +249,43 @@ pub fn undo_last_from(vault: &Vault, dest: &Path) -> Result<Snapshot, VaultError
     }
     let raw = fs::read_to_string(dest)
         .map_err(|e| VaultError::Io(format!("failed to read undo {}: {e}", dest.display())))?;
-    // Current format covers multi-note mutations like defer.
-    if let Ok(record) = serde_json::from_str::<UndoRecordMulti>(&raw)
-        && !record.files.is_empty()
-    {
-        let vault_s = vault.root().display().to_string();
-        if record.vault != vault_s {
-            return Err(VaultError::Io(
-                "undo record is for a different vault; refusing to restore".into(),
-            ));
-        }
-        let date = NaiveDate::parse_from_str(&record.date, "%Y-%m-%d")
-            .map_err(|_| VaultError::Io(format!("invalid undo date {}", record.date)))?;
-        for file in &record.files {
-            let path = PathBuf::from(&file.path);
-            match &file.before {
-                Some(before) => crate::todos::write_atomic_public(vault.root(), &path, before)?,
-                None => {
-                    // File was created by the undone mutation; remove it again,
-                    // but only when it is safely inside the vault.
-                    if path.exists() && path_inside_vault(vault.root(), &path) {
-                        let _ = fs::remove_file(&path);
-                    }
-                }
+    // Current format covers multi-note mutations like defer; otherwise fall
+    // back to the legacy single-file record.
+    let record = match serde_json::from_str::<UndoRecordMulti>(&raw) {
+        Ok(record) if !record.files.is_empty() => record,
+        _ => {
+            let legacy: UndoRecord = serde_json::from_str(&raw)
+                .map_err(|e| VaultError::Io(format!("failed to parse undo: {e}")))?;
+            UndoRecordMulti {
+                vault: legacy.vault,
+                date: legacy.date,
+                files: vec![UndoFile {
+                    path: legacy.path,
+                    before: Some(legacy.before),
+                }],
             }
         }
-        let _ = fs::remove_file(dest);
-        return read_snapshot(vault, date);
-    }
-    let record: UndoRecord = serde_json::from_str(&raw)
-        .map_err(|e| VaultError::Io(format!("failed to parse undo: {e}")))?;
-    let vault_s = vault.root().display().to_string();
-    if record.vault != vault_s {
+    };
+    if record.vault != vault.root().display().to_string() {
         return Err(VaultError::Io(
             "undo record is for a different vault; refusing to restore".into(),
         ));
     }
     let date = NaiveDate::parse_from_str(&record.date, "%Y-%m-%d")
         .map_err(|_| VaultError::Io(format!("invalid undo date {}", record.date)))?;
-    let path = PathBuf::from(&record.path);
-    crate::todos::write_atomic_public(vault.root(), &path, &record.before)?;
+    for file in &record.files {
+        let path = PathBuf::from(&file.path);
+        match &file.before {
+            Some(before) => crate::todos::write_atomic(vault.root(), &path, before)?,
+            None => {
+                // File was created by the undone mutation; remove it again,
+                // but only when it is safely inside the vault.
+                if path.exists() && path_inside_vault(vault.root(), &path) {
+                    let _ = fs::remove_file(&path);
+                }
+            }
+        }
+    }
     let _ = fs::remove_file(dest);
     read_snapshot(vault, date)
 }
@@ -325,7 +293,15 @@ pub fn undo_last_from(vault: &Vault, dest: &Path) -> Result<Snapshot, VaultError
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicU64, Ordering};
+    use crate::test_util::{TestVault, day};
+    use std::os::unix::fs::PermissionsExt;
+
+    const TODAY: &str = "Daily/2026-08-20.md";
+    const TOMORROW: &str = "Daily/2026-08-21.md";
+
+    fn mode(path: &Path) -> u32 {
+        fs::metadata(path).unwrap().permissions().mode() & 0o777
+    }
 
     #[test]
     fn undo_cache_needs_home_or_xdg_cache_home() {
@@ -344,246 +320,113 @@ mod tests {
         );
     }
 
-    #[cfg(unix)]
     #[test]
     fn undo_cache_dir_is_owner_only() {
-        use std::os::unix::fs::PermissionsExt;
-        let root = tmp_path("undo-dir-mode");
-        let nested = root.join("a").join("b");
+        let dir = TestVault::new();
+        let nested = dir.root.join("a/b");
         create_private_dir(&nested).unwrap();
-        let mode = fs::metadata(&nested).unwrap().permissions().mode() & 0o777;
-        assert_eq!(mode, 0o700, "undo cache dir must not be readable by others");
-        let _ = fs::remove_dir_all(&root);
+        assert_eq!(
+            mode(&nested),
+            0o700,
+            "undo cache dir must not be readable by others"
+        );
     }
 
-    static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
-
-    /// Unique temp path per call (process id + sequence + nanos), so parallel
-    /// test threads never share an undo file or vault dir. Tests use the
-    /// explicit-path undo variants and never touch the process-global
-    /// `OBSIDIAN_DAILY_QS_UNDO_PATH` override.
-    fn tmp_path(prefix: &str) -> PathBuf {
-        let n = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        std::env::temp_dir().join(format!(
-            "obsidian-daily-qs-{prefix}-{}-{n}-{nanos}",
-            std::process::id()
-        ))
+    fn record_secret(vault: &TestVault, undo_file: &Path) {
+        let note_path = vault.root.join("2026-08-20.md");
+        record_before_multi_to(
+            vault,
+            day(20),
+            &[(&note_path, Some("- [ ] secret\n"))],
+            undo_file,
+        )
+        .unwrap();
     }
 
-    fn tmp_undo_path() -> PathBuf {
-        tmp_path("undo").with_extension("json")
-    }
-
-    #[cfg(unix)]
     #[test]
     fn undo_file_is_owner_only() {
-        use std::os::unix::fs::PermissionsExt;
-        let undo_file = tmp_undo_path();
-        let _ = fs::remove_file(&undo_file);
-
-        let vault_root = tmp_path("undo-vault");
-        let _ = fs::remove_dir_all(&vault_root);
-        fs::create_dir_all(&vault_root).unwrap();
-        let vault = Vault {
-            root: vault_root.clone(),
-            archive: None,
-        };
-        let date = NaiveDate::from_ymd_opt(2026, 8, 20).unwrap();
-        let note_path = vault_root.join("2026-08-20.md");
-
-        record_before_multi_to(
-            &vault,
-            date,
-            &[(&note_path, Some("- [ ] secret\n"))],
-            &undo_file,
-        )
-        .unwrap();
-
-        let mode = fs::metadata(&undo_file).unwrap().permissions().mode();
-        assert_eq!(
-            mode & 0o777,
-            0o600,
-            "undo file should be owner-only (0600), got {:04o}",
-            mode & 0o777
-        );
-
-        let _ = fs::remove_file(&undo_file);
-        let _ = fs::remove_dir_all(&vault_root);
+        let vault = TestVault::new();
+        let undo_file = vault.root.join("undo.json");
+        record_secret(&vault, &undo_file);
+        assert_eq!(mode(&undo_file), 0o600, "undo file should be owner-only");
     }
 
-    #[cfg(unix)]
     #[test]
     fn restricts_existing_world_readable_undo_file() {
-        use std::os::unix::fs::PermissionsExt;
-        let undo_file = tmp_undo_path();
-        let _ = fs::remove_file(&undo_file);
+        let vault = TestVault::new();
         // Simulate a pre-existing undo file from a previous version that was
         // created world-readable (0644).
-        fs::write(&undo_file, "{}").unwrap();
+        let undo_file = vault.write("undo.json", "{}");
         fs::set_permissions(&undo_file, fs::Permissions::from_mode(0o644)).unwrap();
-
-        let vault_root = tmp_path("undo-vault-existing");
-        let _ = fs::remove_dir_all(&vault_root);
-        fs::create_dir_all(&vault_root).unwrap();
-        let vault = Vault {
-            root: vault_root.clone(),
-            archive: None,
-        };
-        let date = NaiveDate::from_ymd_opt(2026, 8, 20).unwrap();
-        let note_path = vault_root.join("2026-08-20.md");
-
-        record_before_multi_to(
-            &vault,
-            date,
-            &[(&note_path, Some("- [ ] secret\n"))],
-            &undo_file,
-        )
-        .unwrap();
-
-        let mode = fs::metadata(&undo_file).unwrap().permissions().mode();
+        record_secret(&vault, &undo_file);
         assert_eq!(
-            mode & 0o777,
+            mode(&undo_file),
             0o600,
-            "pre-existing undo file should be restricted to 0600, got {:04o}",
-            mode & 0o777
+            "pre-existing undo file should be restricted to 0600"
         );
-
-        let _ = fs::remove_file(&undo_file);
-        let _ = fs::remove_dir_all(&vault_root);
     }
 
-    fn defer_vault(root: PathBuf) -> (Vault, NaiveDate) {
-        let _ = fs::remove_dir_all(&root);
-        fs::create_dir_all(root.join(".obsidian")).unwrap();
-        fs::create_dir_all(root.join("Daily")).unwrap();
-        fs::write(
-            root.join(".obsidian/daily-notes.json"),
-            r#"{"folder":"Daily","format":"YYYY-MM-DD"}"#,
+    fn defer_later(vault: &TestVault) -> PathBuf {
+        let undo_file = vault.root.join("undo.json");
+        crate::todos::defer_todo_to(
+            vault,
+            day(20),
+            2,
+            Some("later"),
+            false,
+            None,
+            Some(&undo_file),
         )
         .unwrap();
-        let date = NaiveDate::from_ymd_opt(2026, 8, 20).unwrap();
-        (
-            Vault {
-                root,
-                archive: None,
-            },
-            date,
-        )
+        undo_file
     }
 
     #[test]
     fn defer_undo_restores_both_notes() {
-        let undo_file = tmp_undo_path();
-        let _ = fs::remove_file(&undo_file);
-        let root = tmp_path("defer-undo");
-        let (vault, date) = defer_vault(root.clone());
-        fs::write(
-            root.join("Daily/2026-08-20.md"),
-            "- [ ] keep\n- [ ] later\n",
-        )
-        .unwrap();
-        fs::write(root.join("Daily/2026-08-21.md"), "# 2026-08-21\n").unwrap();
+        let vault = TestVault::daily("Daily");
+        vault.write(TODAY, "- [ ] keep\n- [ ] later\n");
+        vault.write(TOMORROW, "# 2026-08-21\n");
 
-        crate::todos::defer_todo_to(
-            &vault,
-            date,
-            2,
-            Some("later"),
-            false,
-            None,
-            Some(&undo_file),
-        )
-        .unwrap();
-        assert_eq!(
-            fs::read_to_string(root.join("Daily/2026-08-20.md")).unwrap(),
-            "- [ ] keep\n"
-        );
-        assert!(
-            fs::read_to_string(root.join("Daily/2026-08-21.md"))
-                .unwrap()
-                .contains("- [ ] later")
-        );
+        let undo_file = defer_later(&vault);
+        assert_eq!(vault.read(TODAY), "- [ ] keep\n");
+        assert!(vault.read(TOMORROW).contains("- [ ] later"));
 
         undo_last_from(&vault, &undo_file).unwrap();
-        assert_eq!(
-            fs::read_to_string(root.join("Daily/2026-08-20.md")).unwrap(),
-            "- [ ] keep\n- [ ] later\n"
-        );
-        assert_eq!(
-            fs::read_to_string(root.join("Daily/2026-08-21.md")).unwrap(),
-            "# 2026-08-21\n"
-        );
-
-        let _ = fs::remove_file(&undo_file);
-        let _ = fs::remove_dir_all(&root);
+        assert_eq!(vault.read(TODAY), "- [ ] keep\n- [ ] later\n");
+        assert_eq!(vault.read(TOMORROW), "# 2026-08-21\n");
     }
 
     #[test]
     fn defer_undo_deletes_created_tomorrow_note() {
-        let undo_file = tmp_undo_path();
-        let _ = fs::remove_file(&undo_file);
-        let root = tmp_path("defer-undo-created");
-        let (vault, date) = defer_vault(root.clone());
-        fs::write(
-            root.join("Daily/2026-08-20.md"),
-            "- [ ] keep\n- [ ] later\n",
-        )
-        .unwrap();
-        assert!(!root.join("Daily/2026-08-21.md").exists());
+        let vault = TestVault::daily("Daily");
+        vault.write(TODAY, "- [ ] keep\n- [ ] later\n");
+        let tomorrow = vault.root.join(TOMORROW);
+        assert!(!tomorrow.exists());
 
-        crate::todos::defer_todo_to(
-            &vault,
-            date,
-            2,
-            Some("later"),
-            false,
-            None,
-            Some(&undo_file),
-        )
-        .unwrap();
-        assert!(root.join("Daily/2026-08-21.md").exists());
+        let undo_file = defer_later(&vault);
+        assert!(tomorrow.exists());
 
         undo_last_from(&vault, &undo_file).unwrap();
-        assert_eq!(
-            fs::read_to_string(root.join("Daily/2026-08-20.md")).unwrap(),
-            "- [ ] keep\n- [ ] later\n"
-        );
+        assert_eq!(vault.read(TODAY), "- [ ] keep\n- [ ] later\n");
         assert!(
-            !root.join("Daily/2026-08-21.md").exists(),
+            !tomorrow.exists(),
             "undo of a defer that created tomorrow's note should delete it again"
         );
-
-        let _ = fs::remove_file(&undo_file);
-        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
     fn undo_restores_legacy_single_file_record() {
-        let undo_file = tmp_undo_path();
-        let vault_root = tmp_path("legacy-undo-vault");
-        let _ = fs::remove_dir_all(&vault_root);
-        fs::create_dir_all(&vault_root).unwrap();
-        let note = vault_root.join("2026-08-20.md");
-        fs::write(&note, "- [ ] changed\n").unwrap();
+        let vault = TestVault::new();
+        let note = vault.write("2026-08-20.md", "- [ ] changed\n");
         let legacy = serde_json::json!({
-            "vault": vault_root.display().to_string(),
+            "vault": vault.root.display().to_string(),
             "date": "2026-08-20",
             "path": note.display().to_string(),
             "before": "- [ ] original\n",
         });
-        fs::write(&undo_file, serde_json::to_string_pretty(&legacy).unwrap()).unwrap();
-        let vault = Vault {
-            root: vault_root.clone(),
-            archive: None,
-        };
+        let undo_file = vault.write("undo.json", &serde_json::to_string_pretty(&legacy).unwrap());
         undo_last_from(&vault, &undo_file).unwrap();
-        assert_eq!(fs::read_to_string(&note).unwrap(), "- [ ] original\n");
+        assert_eq!(vault.read("2026-08-20.md"), "- [ ] original\n");
         assert!(!undo_file.exists());
-
-        let _ = fs::remove_dir_all(&vault_root);
     }
 }

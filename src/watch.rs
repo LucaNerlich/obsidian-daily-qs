@@ -6,9 +6,9 @@ use std::path::PathBuf;
 use std::thread;
 use std::time::Duration;
 
-use chrono::Local;
+use chrono::{Local, NaiveDate};
 
-use crate::config::Vault;
+use crate::config::{Vault, VaultError};
 use crate::status::Snapshot;
 use crate::todos::read_snapshot_filtered;
 
@@ -35,15 +35,25 @@ pub fn current_snapshot(
     cli_archive: Option<String>,
     heading: Option<&str>,
 ) -> Snapshot {
-    match Vault::resolve(cli_vault, cli_archive) {
-        Ok(vault) => {
-            let date = Local::now().date_naive();
-            match read_snapshot_filtered(&vault, date, heading) {
-                Ok(snap) => snap,
-                Err(err) => Snapshot::error_with_code(err.to_string(), err.error_code()),
-            }
-        }
-        Err(err) => Snapshot::error_with_code(err.to_string(), err.error_code()),
+    snapshot_for(
+        Vault::resolve(cli_vault, cli_archive),
+        Ok(None),
+        |vault, d| read_snapshot_filtered(vault, d, heading),
+    )
+}
+
+/// Run `f` on a resolved vault for `date` (today when `None`), turning any
+/// failure into an error snapshot. Vault errors win over date errors.
+pub fn snapshot_for(
+    vault: Result<Vault, VaultError>,
+    date: Result<Option<NaiveDate>, String>,
+    f: impl FnOnce(&Vault, NaiveDate) -> Result<Snapshot, VaultError>,
+) -> Snapshot {
+    match (vault, date) {
+        (Err(err), _) => err.into(),
+        (_, Err(err)) => Snapshot::error_with_code(err, "io"),
+        (Ok(vault), Ok(date)) => f(&vault, date.unwrap_or_else(|| Local::now().date_naive()))
+            .unwrap_or_else(Snapshot::from),
     }
 }
 
@@ -74,24 +84,15 @@ fn emit(snap: &Snapshot) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::status::State;
-
     fn snap_with_carry(carry: usize) -> Snapshot {
         Snapshot {
-            state: State::Ok,
-            date: Some("2026-08-21".into()),
-            path: Some("/nonexistent/vault/Daily/2026-08-21.md".into()),
-            exists: Some(true),
-            open_count: Some(0),
-            done_count: Some(0),
-            todos: Some(Vec::new()),
-            obsidian_uri: None,
             carry_over_count: Some(carry),
-            is_today: Some(true),
-            template_name: None,
-            created_from_template: None,
-            error_code: None,
-            error: None,
+            ..Snapshot::ok(
+                "2026-08-21".into(),
+                "/nonexistent/vault/Daily/2026-08-21.md".into(),
+                true,
+                Vec::new(),
+            )
         }
     }
 

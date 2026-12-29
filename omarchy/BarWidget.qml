@@ -70,33 +70,16 @@ BarWidget {
   readonly property var panelItem: panelLoader.item
   readonly property bool opened: panelItem ? panelItem.opened === true : false
 
-  // Today (bar label) — always fed by `watch`.
-  property string statusState: root.archSupported ? "ok" : "error"
-  property string date: ""
-  property bool exists: false
-  property int openCount: 0
-  property int doneCount: 0
-  property var todos: []
-  property string error: root.archSupported ? "" : "Unsupported architecture: " + hostArch
-  property string errorCode: root.archSupported ? "" : "bad_arch"
-  property int carryOverCount: 0
-  property bool isToday: true
-  property string templateName: ""
+  // Today (bar label) — always fed by `watch`. Replaced whole on update.
+  property var status: root.archSupported ? Model.snapshot()
+    : Model.snapshot({ state: "error", errorCode: "bad_arch", error: "Unsupported architecture: " + hostArch })
 
-  // Panel view (may differ from today when day-switching).
+  // Panel view (may differ from today when day-switching). `viewDate` is kept
+  // apart so switching days does not replace the shown todos early.
   property string viewDate: ""
-  property string viewStatusState: "ok"
-  property bool viewExists: false
-  property int viewOpenCount: 0
-  property int viewDoneCount: 0
-  property var viewTodos: []
-  property string viewError: ""
-  property string viewErrorCode: ""
-  property int viewCarryOverCount: 0
-  property bool viewIsToday: true
-  property string viewTemplateName: ""
+  property var view: Model.snapshot()
   // Bumped on every failed action response. A failure can repeat the identical
-  // `viewStatusState`/`viewError` values, which emits no change signal, so the
+  // state/error values, which emits no change signal, so the
   // panel cannot detect it by watching those; this counter is monotonic, so its
   // change handler always fires.
   property int viewFailureSeq: 0
@@ -114,29 +97,17 @@ BarWidget {
   readonly property bool hideWhenDone: setting("hideWhenDone", false) === true
   readonly property bool hideWhenEmpty: setting("hideWhenEmpty", false) === true
 
-  readonly property var status: ({
-    state: root.statusState,
-    date: root.date,
-    exists: root.exists,
-    openCount: root.openCount,
-    doneCount: root.doneCount,
-    todos: root.todos,
-    error: root.error,
-    errorCode: root.errorCode,
-    carryOverCount: root.carryOverCount,
-    isToday: root.isToday,
-    templateName: root.templateName
-  })
+  function patchStatus(fields) {
+    root.status = Object.assign({}, root.status, fields)
+  }
+
   readonly property string labelText: Model.labelText(status)
   readonly property string tooltipText: Model.tooltipText(status)
   readonly property real progress: Model.progressRatio(status)
   readonly property bool conceal: Model.shouldConceal(status, hideWhenDone, hideWhenEmpty)
   readonly property color urgent: bar ? bar.urgent : Color.urgent
 
-  // Private fields the backend reads from stdin. The vault root and archive
-  // pattern are settings too, so they ride the same channel as todo text:
-  // argv is world-readable without hidepid, and the watch process would keep
-  // the absolute vault path visible for its whole run (#102).
+  // Private fields the backend reads from stdin (see `pendingActionStdin`).
   function privatePayload(fields) {
     var payload = {}
     var keys = fields ? Object.keys(fields) : []
@@ -150,10 +121,7 @@ BarWidget {
   }
 
   function headingArgs() {
-    var args = []
-    if (root.todoHeading !== "")
-      args.push("--heading", root.todoHeading)
-    return args
+    return root.todoHeading !== "" ? ["--heading", root.todoHeading] : []
   }
 
   // Effective insert target: explicit insertHeading wins, otherwise follow
@@ -162,10 +130,7 @@ BarWidget {
   readonly property string effectiveInsertHeading: root.insertHeading !== "" ? root.insertHeading : root.todoHeading
 
   function insertHeadingArgs() {
-    var args = []
-    if (root.effectiveInsertHeading !== "")
-      args.push("--heading", root.effectiveInsertHeading)
-    return args
+    return root.effectiveInsertHeading !== "" ? ["--heading", root.effectiveInsertHeading] : []
   }
 
   function restartWatch() {
@@ -181,12 +146,9 @@ BarWidget {
   function saveVaultPath(path) {
     var expanded = Model.expandPath(path, root.homeDir)
     if (expanded === "") return
-    // The one launch that still carries the path in argv, and only while the
-    // save runs: omarchy's settings CLI takes the value as an argument
-    // (bin/omarchy-bar has no stdin channel), and it is the supported way to
-    // write the setting. The long-lived watch/week/action launches all take
-    // the vault on stdin instead (#102). Saving is user-initiated from the
-    // setup state, with the value the user just typed.
+    // The one launch that still carries the path in argv: omarchy's settings
+    // CLI (bin/omarchy-bar) has no stdin channel. Saving is user-initiated
+    // from the setup state, with the value the user just typed.
     settingsProc.command = ["omarchy", "bar", "set", "luca.obsidian-daily", "vaultPath", expanded]
     settingsProc.running = true
   }
@@ -211,35 +173,16 @@ BarWidget {
   function applyTodayLine(line) {
     var parsed = Model.parseLine(String(line || ""))
     if (!parsed) return
-    root.statusState = parsed.state
-    root.date = parsed.date
-    root.exists = parsed.exists === true
-    root.openCount = parsed.openCount
-    root.doneCount = parsed.doneCount
-    root.todos = parsed.todos || []
-    root.error = parsed.error || ""
-    root.errorCode = parsed.errorCode || ""
-    root.carryOverCount = parsed.carryOverCount || 0
-    root.isToday = parsed.isToday === true
-    root.templateName = parsed.templateName || ""
+    root.status = parsed
     if (root.viewDate === "" || root.viewDate === parsed.date)
       root.applyViewParsed(parsed)
   }
 
   function applyViewParsed(parsed) {
     if (!parsed) return
-    root.viewStatusState = parsed.state
     if (parsed.state === "error") root.viewFailureSeq += 1
     root.viewDate = parsed.date || root.viewDate
-    root.viewExists = parsed.exists === true
-    root.viewOpenCount = parsed.openCount
-    root.viewDoneCount = parsed.doneCount
-    root.viewTodos = parsed.todos || []
-    root.viewError = parsed.error || ""
-    root.viewErrorCode = parsed.errorCode || ""
-    root.viewCarryOverCount = parsed.carryOverCount || 0
-    root.viewIsToday = parsed.isToday === true
-    root.viewTemplateName = parsed.templateName || ""
+    root.view = parsed
   }
 
   function applyViewLine(line) {
@@ -274,10 +217,7 @@ BarWidget {
     if (actionProc.running) return
     if (root.actionQueue.length === 0) return
     var next = root.actionQueue.shift()
-    if (next && next.args)
-      runAction(next.args, next.fields || null)
-    else
-      runAction(next)
+    runAction(next.args, next.fields || null)
   }
 
   function refreshView() {
@@ -289,9 +229,7 @@ BarWidget {
 
   function refreshWeek() {
     var d = root.viewDate || Model.todayIso()
-    // Same heading filter as the day view: an unfiltered week strip counts
-    // checkboxes the panel (correctly) hides and contradicts the day counts
-    // right next to it (#62).
+    // Same heading filter as the day view, so the strip agrees with the panel.
     root.pendingWeekStdin = root.privatePayload(null)
     weekProc.stdinEnabled = true
     weekProc.command = [root.actionBinary].concat(
@@ -329,58 +267,40 @@ BarWidget {
     root.runAction(args, { text: trimmed })
   }
 
-  function toggleTodo(line, text) {
+  // One line-addressed action on the viewed day. `expectText` rides stdin.
+  function lineAction(cmd, line, expectText, extraArgs, fields) {
     var n = Number(line)
     if (!isFinite(n) || n < 1) return
     var d = root.viewDate || Model.todayIso()
-    var args = ["toggle", "--date", d, "--line", String(Math.floor(n))]
-    var fields = typeof text === "string" && text !== "" ? { expectText: text } : null
-    root.runAction(args, fields)
+    var args = [cmd, "--date", d, "--line", String(Math.floor(n))].concat(extraArgs || [])
+    if (typeof expectText === "string" && expectText !== "")
+      fields = Object.assign({}, fields, { expectText: expectText })
+    root.runAction(args, fields || null)
+  }
+
+  function toggleTodo(line, text) {
+    root.lineAction("toggle", line, text)
   }
 
   function editTodo(line, expectText, newText) {
-    var n = Number(line)
-    if (!isFinite(n) || n < 1) return
     var trimmed = String(newText || "").trim()
     if (trimmed === "") return
-    var d = root.viewDate || Model.todayIso()
-    var args = ["edit", "--date", d, "--line", String(Math.floor(n))]
-    var fields = { text: trimmed }
-    if (typeof expectText === "string" && expectText !== "")
-      fields.expectText = expectText
-    root.runAction(args, fields)
+    root.lineAction("edit", line, expectText, [], { text: trimmed })
   }
 
   function deleteTodo(line, text, withChildren) {
-    var n = Number(line)
-    if (!isFinite(n) || n < 1) return
-    var d = root.viewDate || Model.todayIso()
-    var args = ["delete", "--date", d, "--line", String(Math.floor(n))]
-    var fields = typeof text === "string" && text !== "" ? { expectText: text } : null
-    if (withChildren === true)
-      args.push("--with-children")
-    root.runAction(args, fields)
+    root.lineAction("delete", line, text, withChildren === true ? ["--with-children"] : [])
   }
 
   function deferTodo(line, text, withChildren) {
-    var n = Number(line)
-    if (!isFinite(n) || n < 1) return
-    var d = root.viewDate || Model.todayIso()
-    var args = ["defer", "--date", d, "--line", String(Math.floor(n))].concat(root.insertHeadingArgs())
-    var fields = typeof text === "string" && text !== "" ? { expectText: text } : null
+    var extra = root.insertHeadingArgs()
     if (withChildren === true)
-      args.push("--with-children")
-    root.runAction(args, fields)
+      extra.push("--with-children")
+    root.lineAction("defer", line, text, extra)
   }
 
   function indentTodo(line, text, delta) {
-    var n = Number(line)
-    if (!isFinite(n) || n < 1) return
-    var d = root.viewDate || Model.todayIso()
-    var cmd = Number(delta) < 0 ? "outdent" : "indent"
-    var args = [cmd, "--date", d, "--line", String(Math.floor(n))]
-    var fields = typeof text === "string" && text !== "" ? { expectText: text } : null
-    root.runAction(args, fields)
+    root.lineAction(Number(delta) < 0 ? "outdent" : "indent", line, text)
   }
 
   function undoLast() {
@@ -441,13 +361,9 @@ BarWidget {
         var arch = String(line || "").trim()
         root.hostArch = arch
         if (!root.archSupported) {
-          root.statusState = "error"
-          root.errorCode = "bad_arch"
-          root.error = "Unsupported architecture: " + arch
+          root.patchStatus({ state: "error", errorCode: "bad_arch", error: "Unsupported architecture: " + arch })
         } else {
-          root.statusState = "ok"
-          root.errorCode = ""
-          root.error = ""
+          root.patchStatus({ state: "ok", errorCode: "", error: "" })
           watchRestartTimer.interval = 200
           watchRestartTimer.restart()
         }
@@ -457,9 +373,7 @@ BarWidget {
       if (!unameProc.running && !root.archSupported && root.hostArch === "") {
         // uname finished but produced no output.
         root.hostArch = "unknown"
-        root.statusState = "error"
-        root.errorCode = "bad_arch"
-        root.error = "Could not detect system architecture"
+        root.patchStatus({ state: "error", errorCode: "bad_arch", error: "Could not detect system architecture" })
       }
     }
   }
@@ -490,7 +404,6 @@ BarWidget {
     id: watchProc
     property bool startedOnce: false
     property real startedAtMs: 0
-    readonly property int minHealthyRunMs: 10000
     property string lastError: ""
     stdout: SplitParser {
       onRead: function(line) { root.applyTodayLine(line) }
@@ -502,10 +415,7 @@ BarWidget {
       watchProc.startedOnce = true
       watchProc.startedAtMs = Date.now()
       watchProc.lastError = ""
-      // The vault root (and archive pattern) arrive on stdin, never in argv:
-      // this process runs for the whole session, so its cmdline would expose
-      // the absolute path to every local user otherwise (#102). Write after
-      // start, then close stdin so the backend sees EOF.
+      // Private payload on stdin, never argv. Write after start, then close stdin.
       if (root.pendingWatchStdin !== "")
         watchProc.write(root.pendingWatchStdin)
       watchProc.stdinEnabled = false
@@ -514,60 +424,35 @@ BarWidget {
       root.watchRestarting = false
     }
     onExited: {
-      // Deliberately no `statusState = "error"` here. onRunningChanged
-      // classifies the exit immediately after this fires; setting it here
-      // flashed the bar into the error state on a restart we asked for, and
-      // held it there for the whole retry delay.
+      // Deliberately no error state here: onRunningChanged classifies the exit,
+      // and setting it here would flash the bar on a restart we asked for.
       watchRestartTimer.restart()
     }
     onRunningChanged: {
       if (watchProc.running) return
-      var failedStart = !watchProc.startedOnce
-      var deliberateStop = root.watchRestarting
+      var binaryUsed = root.watchBinary
+      var exit = Model.watchExit({
+        started: watchProc.startedOnce,
+        deliberate: root.watchRestarting,
+        ranMs: Date.now() - watchProc.startedAtMs,
+        binary: binaryUsed === root.bundledBinary ? "bundled"
+          : binaryUsed === root.fallbackBinary ? "fallback" : "",
+        bundledFailed: root.watchBundledFailed,
+        fallbackFailed: root.watchFallbackFailed
+      })
       root.watchRestarting = false
       watchProc.startedOnce = false
-      if (deliberateStop && !failedStart) {
-        // We stopped a running watch on purpose (settings or vault change).
-        // restartWatch() already armed the short delay; clear stale stderr so
-        // it cannot mislead a later classification, and leave the state alone.
+      root.watchBundledFailed = exit.bundledFailed
+      root.watchFallbackFailed = exit.fallbackFailed
+      if (exit.kind === "deliberate" || exit.kind === "exited")
         watchProc.lastError = ""
+      if (exit.kind === "deliberate") return
+      if (exit.kind === "exhausted") {
+        root.patchStatus(Model.backendFailure(watchProc.lastError, root.hostArch))
         return
       }
-      var shortLived = !failedStart
-        && (Date.now() - watchProc.startedAtMs) < watchProc.minHealthyRunMs
-      if (!failedStart && !shortLived) {
-        // Graceful backend exit (e.g. signal) — restart without latching.
-        // Still an exit we did not ask for, so surface it: `watch` only exits
-        // on a signal or EPIPE, and a watch that keeps dying after a long run
-        // must not be displayed as healthy for the whole retry delay. A
-        // deliberate stop returned above, so this cannot flash the bar on a
-        // settings change.
-        watchProc.lastError = ""
-        watchRestartTimer.interval = 5000
-        watchRestartTimer.restart()
-        if (root.statusState !== "error") root.statusState = "error"
-        return
-      }
-
-      if (root.statusState !== "error") root.statusState = "error"
-      var isExecError = /exec format error|cannot execute binary file|No such file/i.test(watchProc.lastError)
-      var binaryUsed = root.watchBinary
-      if (binaryUsed === root.bundledBinary) {
-        root.watchBundledFailed = true
-      } else if (binaryUsed === root.fallbackBinary) {
-        root.watchFallbackFailed = true
-      }
-
-      if (root.watchBinaryExhausted) {
-        root.errorCode = isExecError ? "exec_error" : "backend_error"
-        root.error = isExecError
-          ? "Backend cannot run on this architecture (" + root.hostArch + ")"
-          : "Backend failed to start"
-        return
-      }
-
-      // Retry with the other candidate on the next restart cycle.
-      watchRestartTimer.interval = 2000
+      root.patchStatus({ state: "error" })
+      watchRestartTimer.interval = exit.delay
       watchRestartTimer.restart()
     }
   }
@@ -595,9 +480,6 @@ BarWidget {
     stdinEnabled: true
     stdout: SplitParser {
       onRead: function(line) {
-        // Week summaries are handled by weekProc; ignore non-snapshot lines.
-        if (String(line || "").indexOf('"days"') !== -1 && String(line || "").indexOf('"todos"') === -1)
-          return
         root.applyViewLine(line)
         var parsed = Model.parseLine(String(line || ""))
         if (parsed && parsed.date && parsed.date === Model.todayIso())
@@ -630,7 +512,6 @@ BarWidget {
         return
       }
 
-      var isExecError = /exec format error|cannot execute binary file|No such file/i.test(actionProc.lastError)
       var binaryUsed = root.actionBinary
       if (binaryUsed === root.bundledBinary) {
         root.actionBundledFailed = true
@@ -639,12 +520,8 @@ BarWidget {
       }
 
       if (root.actionBinaryExhausted) {
-        root.viewStatusState = "error"
         root.viewFailureSeq += 1
-        root.viewErrorCode = isExecError ? "exec_error" : "backend_error"
-        root.viewError = isExecError
-          ? "Backend cannot run on this architecture (" + root.hostArch + ")"
-          : "Backend failed to start"
+        root.view = Object.assign({}, root.view, Model.backendFailure(actionProc.lastError, root.hostArch))
         root.pendingActionArgs = []
         root.pendingActionStdin = ""
         root.drainActionQueue()
@@ -674,9 +551,9 @@ BarWidget {
     hasVisualContent: true
     concealed: root.conceal
     fixedWidth: vertical ? -1 : contentRow.implicitWidth + Style.space(16)
-    foreground: root.statusState === "error" ? root.urgent : Color.bar.text
+    foreground: root.status.state === "error" ? root.urgent : Color.bar.text
     activeColor: Color.bar.active
-    active: root.statusState === "error" || root.carryOverCount > 0
+    active: root.status.state === "error" || root.status.carryOverCount > 0
     horizontalMargin: 8.5
     verticalPadding: 6
     tooltipText: root.tooltipText
@@ -715,7 +592,7 @@ BarWidget {
           border.color: button.iconColor
           // Approximate fill via opacity when progress high; full ring otherwise.
           opacity: 0.15 + 0.85 * root.progress
-          visible: root.statusState === "ok" && root.exists
+          visible: root.status.state === "ok" && root.status.exists
         }
 
         ObsidianIcon {

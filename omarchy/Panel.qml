@@ -26,9 +26,7 @@ Panel {
   readonly property real todoHoverOverflow: Style.space(6)
 
   property bool openOnly: hasWatcher ? watcher.openOnlyDefault === true : false
-  // `BarWidget.sortOrderSetting` is readonly and already normalized (alpha ->
-  // alphabetical, anything unknown -> default), so re-mapping it here only
-  // creates a second place to update when a sort mode is added.
+  // Already normalized by `BarWidget.sortOrderSetting`.
   property string sortOrder: hasWatcher ? String(watcher.sortOrderSetting || "default") : "default"
   property string searchText: ""
   property int selectedIndex: -1
@@ -40,38 +38,17 @@ Panel {
   property real todoMenuX: 0
   property real todoMenuY: 0
 
-  readonly property string statusState: hasWatcher ? String(watcher.viewStatusState || "ok") : "ok"
+  readonly property var status: hasWatcher ? watcher.view : Model.snapshot()
   readonly property string date: hasWatcher ? String(watcher.viewDate || "") : ""
-  readonly property bool exists: hasWatcher ? watcher.viewExists === true : false
-  readonly property int openCount: hasWatcher ? Number(watcher.viewOpenCount || 0) : 0
-  readonly property int doneCount: hasWatcher ? Number(watcher.viewDoneCount || 0) : 0
-  readonly property var todos: hasWatcher ? (watcher.viewTodos || []) : []
+  readonly property var todos: status.todos
   readonly property bool searchAvailable: root.todos.length >= 3
-  readonly property string error: hasWatcher ? String(watcher.viewError || "") : ""
-  readonly property string errorCode: hasWatcher ? String(watcher.viewErrorCode || "") : ""
-  readonly property int carryOverCount: hasWatcher ? Number(watcher.viewCarryOverCount || 0) : 0
-  readonly property bool isToday: hasWatcher ? watcher.viewIsToday === true : true
-  readonly property string templateName: hasWatcher ? String(watcher.viewTemplateName || "") : ""
   readonly property var weekDays: hasWatcher ? (watcher.weekDays || []) : []
 
-  readonly property var status: ({
-    state: root.statusState,
-    date: root.date,
-    exists: root.exists,
-    openCount: root.openCount,
-    doneCount: root.doneCount,
-    todos: root.todos,
-    error: root.error,
-    errorCode: root.errorCode,
-    carryOverCount: root.carryOverCount,
-    isToday: root.isToday,
-    templateName: root.templateName
-  })
   readonly property bool vaultSetupError: Model.isVaultSetupError(status)
   readonly property string metaText: Model.metaLine(status)
   readonly property var shownTodos: Model.visibleTodos(status, root.openOnly, root.searchText, root.sortOrder)
   readonly property string emptyText: Model.emptyMessage(status, root.openOnly, root.searchText)
-  readonly property color iconColor: root.statusState === "error" ? root.urgent : root.foreground
+  readonly property color iconColor: root.status.state === "error" ? root.urgent : root.foreground
   readonly property var selectedTodo: (selectedIndex >= 0 && selectedIndex < shownTodos.length)
     ? shownTodos[selectedIndex] : null
 
@@ -95,8 +72,14 @@ Panel {
       inputField.forceActiveFocus()
   }
 
+  // Forward to the host widget; a no-op before `injectPanel` runs.
+  function call(name, args) {
+    if (hasWatcher && typeof watcher[name] === "function")
+      watcher[name].apply(watcher, args || [])
+  }
+
   function addTodo(underSelected) {
-    if (!hasWatcher || typeof watcher.addTodo !== "function") return
+    if (!hasWatcher) return
     if (String(inputField.text || "").trim() === "") return
     var underLine = undefined
     if (underSelected === true && root.selectedTodo)
@@ -105,36 +88,22 @@ Panel {
       root.clearSearch()
       root.pendingAppendCount += 1
     }
-    watcher.addTodo(inputField.text, underLine)
+    root.call("addTodo", [inputField.text, underLine])
     inputField.text = ""
-  }
-
-  function toggleTodo(line, text) {
-    if (!hasWatcher || typeof watcher.toggleTodo !== "function") return
-    watcher.toggleTodo(line, text)
-  }
-
-  function editTodo(line, expectText, newText) {
-    if (!hasWatcher || typeof watcher.editTodo !== "function") return
-    watcher.editTodo(line, expectText, newText)
   }
 
   function deleteSelected() {
     root.deleteTodo(root.selectedTodo)
   }
 
-  function deleteTodo(todo) {
-    if (!todo) return
-    if (!hasWatcher || typeof watcher.deleteTodo !== "function") return
+  function todoAction(name, todo) {
+    if (!todo || !hasWatcher) return
     root.closeTodoMenu()
-    watcher.deleteTodo(todo.line, todo.text, true)
+    root.call(name, [todo.line, todo.text, true])
   }
 
-  function deferTodo(todo) {
-    if (!todo) return
-    if (!hasWatcher || typeof watcher.deferTodo !== "function") return
-    root.closeTodoMenu()
-    watcher.deferTodo(todo.line, todo.text, true)
+  function deleteTodo(todo) {
+    root.todoAction("deleteTodo", todo)
   }
 
   function closeTodoMenu() {
@@ -159,46 +128,13 @@ Panel {
 
   function indentSelected(delta) {
     if (!root.selectedTodo) return
-    if (!hasWatcher || typeof watcher.indentTodo !== "function") return
-    watcher.indentTodo(root.selectedTodo.line, root.selectedTodo.text, delta)
+    root.call("indentTodo", [root.selectedTodo.line, root.selectedTodo.text, delta])
   }
 
-  function undoLast() {
-    if (!hasWatcher || typeof watcher.undoLast !== "function") return
-    watcher.undoLast()
-  }
-
-  function shiftDay(delta) {
-    if (!hasWatcher || typeof watcher.shiftView !== "function") return
+  function navigate(name, args) {
+    if (!hasWatcher) return
     root.cancelEdit()
-    watcher.shiftView(delta)
-  }
-
-  function goToday() {
-    if (!hasWatcher || typeof watcher.goToday !== "function") return
-    root.cancelEdit()
-    watcher.goToday()
-  }
-
-  function goToDate(dateStr) {
-    if (!hasWatcher || typeof watcher.goToDate !== "function") return
-    root.cancelEdit()
-    watcher.goToDate(dateStr)
-  }
-
-  function carryOver() {
-    if (!hasWatcher || typeof watcher.carryOver !== "function") return
-    watcher.carryOver()
-  }
-
-  function openInObsidian() {
-    if (!hasWatcher || typeof watcher.openInObsidian !== "function") return
-    watcher.openInObsidian()
-  }
-
-  function saveVaultPath(path) {
-    if (!hasWatcher || typeof watcher.saveVaultPath !== "function") return
-    watcher.saveVaultPath(path)
+    root.call(name, args)
   }
 
   function switchPanel(direction) {
@@ -224,7 +160,7 @@ Panel {
       root.cancelEdit()
       return
     }
-    root.editTodo(line, root.editingOriginal, trimmed)
+    root.call("editTodo", [line, root.editingOriginal, trimmed])
     root.cancelEdit()
   }
 
@@ -242,7 +178,7 @@ Panel {
 
   function activateSelected() {
     if (!root.selectedTodo) return
-    root.toggleTodo(root.selectedTodo.line, root.selectedTodo.text)
+    root.call("toggleTodo", [root.selectedTodo.line, root.selectedTodo.text])
   }
 
   function scrollItemIntoView(item) {
@@ -312,11 +248,8 @@ Panel {
     }
   }
 
-  // A failed mutation can repeat the identical `statusState`/`error` values
-  // (a deterministic OS error on a stable path), and QML only emits a change
-  // signal when a value actually differs — so watching those two left the
-  // optimistic counter armed. `viewFailureSeq` is monotonic: it changes on
-  // every failure, so this handler always runs.
+  // `viewFailureSeq` changes on every failure, even a repeated identical one,
+  // so the optimistic counter is always disarmed.
   readonly property int viewFailureSeq: hasWatcher ? Number(watcher.viewFailureSeq || 0) : 0
   onViewFailureSeqChanged: root.pendingAppendCount = 0
 
@@ -338,6 +271,43 @@ Panel {
     } else {
       root.cancelEdit()
       root.closeTodoMenu()
+    }
+  }
+
+  component PlainText: Text {
+    textFormat: Text.PlainText
+    color: root.foreground
+    font.family: root.fontFamily
+    font.pixelSize: Style.font.body
+  }
+
+  component ActionButton: PanelActionButton {
+    foreground: root.foreground
+    fontFamily: root.fontFamily
+  }
+
+  component TextButton: Button {
+    bordered: true
+    foreground: root.foreground
+    fontFamily: root.fontFamily
+  }
+
+  component CheckMark: BorderSurface {
+    id: checkMark
+    property bool markChecked: false
+    property bool markHovered: false
+    color: markChecked ? Style.selectedFillFor(root.foreground, root.accent) : "transparent"
+    borderSpec: Border.controlSpec(
+      markChecked ? "selected" : (markHovered ? "hover" : "normal"),
+      root.foreground,
+      root.accent)
+
+    PlainText {
+      anchors.centerIn: parent
+      visible: checkMark.markChecked
+      text: "\u2713"
+      font.pixelSize: Style.font.caption
+      font.bold: true
     }
   }
 
@@ -380,7 +350,7 @@ Panel {
         } else if (t === "]") {
           root.indentSelected(1)
         } else if (t === "u" || t === "U") {
-          root.undoLast()
+          root.call("undoLast")
         } else if (t === "e" || t === "E") {
           root.startEdit(root.selectedTodo)
         }
@@ -415,38 +385,30 @@ Panel {
               Row {
                 spacing: Style.space(4)
 
-                PanelActionButton {
+                ActionButton {
                   iconText: "\u25C0"
                   tooltipText: "Previous day"
-                  foreground: root.foreground
-                  fontFamily: root.fontFamily
-                  onClicked: root.shiftDay(-1)
+                  onClicked: root.navigate("shiftView", [-1])
                 }
 
-                PanelActionButton {
+                ActionButton {
                   iconText: "\u25CF"
                   tooltipText: "Today"
-                  visible: !root.isToday
-                  foreground: root.foreground
-                  fontFamily: root.fontFamily
-                  onClicked: root.goToday()
+                  visible: !root.status.isToday
+                  onClicked: root.navigate("goToday")
                 }
 
-                PanelActionButton {
+                ActionButton {
                   iconText: "\u25B6"
                   tooltipText: "Next day"
-                  foreground: root.foreground
-                  fontFamily: root.fontFamily
-                  onClicked: root.shiftDay(1)
+                  onClicked: root.navigate("shiftView", [1])
                 }
 
-                PanelActionButton {
+                ActionButton {
                   iconText: "\u2197"
                   tooltipText: "Open in Obsidian"
                   y: 2
-                  foreground: root.foreground
-                  fontFamily: root.fontFamily
-                  onClicked: root.openInObsidian()
+                  onClicked: root.call("openInObsidian")
                 }
               }
             }
@@ -463,15 +425,11 @@ Panel {
             spacing: Style.space(10)
             visible: root.vaultSetupError
 
-            Text {
+            PlainText {
               width: parent.width
-              text: root.error !== ""
-                ? root.error
+              text: root.status.error !== ""
+                ? root.status.error
                 : "Set your Obsidian vault path to get started."
-              textFormat: Text.PlainText
-              color: root.foreground
-              font.family: root.fontFamily
-              font.pixelSize: Style.font.body
               wrapMode: Text.WordWrap
             }
 
@@ -483,15 +441,12 @@ Panel {
               font.family: root.fontFamily
               font.pixelSize: Style.font.body
               Keys.onEscapePressed: root.close()
-              onAccepted: root.saveVaultPath(vaultPathField.text)
+              onAccepted: root.call("saveVaultPath", [vaultPathField.text])
             }
 
-            Button {
+            TextButton {
               text: "Save vault path"
-              bordered: true
-              foreground: root.foreground
-              fontFamily: root.fontFamily
-              onClicked: root.saveVaultPath(vaultPathField.text)
+              onClicked: root.call("saveVaultPath", [vaultPathField.text])
             }
           }
 
@@ -524,32 +479,28 @@ Panel {
                   MouseArea {
                     anchors.fill: parent
                     cursorShape: Qt.PointingHandCursor
-                    onClicked: root.goToDate(modelData.date)
+                    onClicked: root.navigate("goToDate", [modelData.date])
                   }
 
                   Column {
                     anchors.centerIn: parent
                     spacing: Style.space(3)
 
-                    Text {
+                    PlainText {
                       anchors.horizontalCenter: parent.horizontalCenter
                       text: Model.weekdayShort(modelData.date)
-                      textFormat: Text.PlainText
                       color: modelData.isToday ? root.accent : root.dim
-                      font.family: root.fontFamily
                       font.pixelSize: Style.font.caption
                       font.bold: modelData.date === root.date
                     }
 
-                    Text {
+                    PlainText {
                       anchors.horizontalCenter: parent.horizontalCenter
                       text: {
                         var parts = String(modelData.date || "").split("-")
                         return parts.length === 3 ? String(Number(parts[2])) : ""
                       }
-                      textFormat: Text.PlainText
                       color: modelData.date === root.date ? root.foreground : root.dim
-                      font.family: root.fontFamily
                       font.pixelSize: Style.font.bodySmall
                       font.bold: modelData.date === root.date
                     }
@@ -612,12 +563,10 @@ Panel {
                   }
                 }
 
-                PanelActionButton {
+                ActionButton {
                   visible: root.searchText !== ""
                   iconText: "\u2715"
                   tooltipText: "Clear search"
-                  foreground: root.foreground
-                  fontFamily: root.fontFamily
                   onClicked: {
                     root.clearSearch()
                     searchField.forceActiveFocus()
@@ -627,19 +576,16 @@ Panel {
 
               RowLayout {
                 width: parent.width
-                visible: root.isToday && root.carryOverCount > 0
+                visible: root.status.isToday && root.status.carryOverCount > 0
 
                 Item { Layout.fillWidth: true }
 
-                Button {
-                  text: "Carry over " + root.carryOverCount
-                  bordered: true
-                  foreground: root.foreground
-                  fontFamily: root.fontFamily
+                TextButton {
+                  text: "Carry over " + root.status.carryOverCount
                   fontSize: Style.font.caption
                   horizontalPadding: Style.space(10)
                   verticalPadding: Style.space(4)
-                  onClicked: root.carryOver()
+                  onClicked: root.call("carryOver")
                 }
               }
             }
@@ -672,44 +618,26 @@ Panel {
                 Layout.topMargin: 4
                 onToggled: root.openOnly = checked
 
-                indicator: BorderSurface {
+                indicator: CheckMark {
                   implicitWidth: Style.space(14)
                   implicitHeight: Style.space(14)
                   x: 0
                   y: (hideDoneCheck.height - height) / 2
                   radius: Math.max(2, Style.cornerRadius * 0.4)
-                  color: hideDoneCheck.checked
-                    ? Style.selectedFillFor(root.foreground, root.accent)
-                    : "transparent"
-                  borderSpec: Border.controlSpec(
-                    hideDoneCheck.checked ? "selected" : "normal",
-                    root.foreground,
-                    root.accent)
-
-                  Text {
-                    anchors.centerIn: parent
-                    visible: hideDoneCheck.checked
-                    text: "\u2713"
-                    color: root.foreground
-                    font.family: root.fontFamily
-                    font.pixelSize: Style.font.caption
-                    font.bold: true
-                  }
+                  markChecked: hideDoneCheck.checked
                 }
 
-                contentItem: Text {
+                contentItem: PlainText {
                   leftPadding: hideDoneCheck.indicator.width + hideDoneCheck.spacing
                   text: hideDoneCheck.text
-                  textFormat: Text.PlainText
                   color: root.dim
-                  font.family: root.fontFamily
                   font.pixelSize: Style.font.caption
                   font.bold: true
                   verticalAlignment: Text.AlignVCenter
                 }
               }
 
-              PanelActionButton {
+              ActionButton {
                 id: sortButton
                 Layout.alignment: Qt.AlignVCenter
                 Layout.topMargin: 4
@@ -720,8 +648,6 @@ Panel {
                   if (root.sortOrder === "alphabetical") return "Sort: Alphabetical (click to cycle)"
                   return "Sort: File order (click to cycle)"
                 }
-                foreground: root.foreground
-                fontFamily: root.fontFamily
                 onClicked: {
                   if (root.sortOrder === "newest") root.sortOrder = "openFirst"
                   else if (root.sortOrder === "openFirst") root.sortOrder = "alphabetical"
@@ -756,17 +682,14 @@ Panel {
           id: todoViewportContent
           width: panelFlick.width
 
-          Text {
+          PlainText {
             x: root.todoHoverOverflow
             width: parent.width - root.todoHoverOverflow * 2
             visible: root.shownTodos.length === 0
             topPadding: Style.space(8)
             bottomPadding: Style.space(8)
             text: root.emptyText
-            textFormat: Text.PlainText
             color: root.dim
-            font.family: root.fontFamily
-            font.pixelSize: Style.font.body
             wrapMode: Text.WordWrap
             horizontalAlignment: Text.AlignHCenter
           }
@@ -842,27 +765,11 @@ Panel {
                         Layout.alignment: Qt.AlignTop
                         Layout.topMargin: Style.space(2)
 
-                        BorderSurface {
+                        CheckMark {
                           anchors.fill: parent
                           radius: Math.max(2, Style.cornerRadius * 0.45)
-                          color: modelData.checked
-                            ? Style.selectedFillFor(root.foreground, root.accent)
-                            : "transparent"
-                          borderSpec: Border.controlSpec(
-                            modelData.checked ? "selected" : (checkboxMouse.containsMouse ? "hover" : "normal"),
-                            root.foreground,
-                            root.accent)
-
-                          Text {
-                            anchors.centerIn: parent
-                            visible: modelData.checked === true
-                            text: "\u2713"
-                            textFormat: Text.PlainText
-                            color: root.foreground
-                            font.family: root.fontFamily
-                            font.pixelSize: Style.font.caption
-                            font.bold: true
-                          }
+                          markChecked: modelData.checked === true
+                          markHovered: checkboxMouse.containsMouse
                         }
 
                         MouseArea {
@@ -876,7 +783,7 @@ Panel {
                             if (root.todoMenuOpen) {
                               root.closeTodoMenu()
                             }
-                            root.toggleTodo(modelData.line, modelData.text)
+                            root.call("toggleTodo", [modelData.line, modelData.text])
                           }
                         }
                       }
@@ -902,22 +809,19 @@ Panel {
                         Keys.onEscapePressed: root.cancelEdit()
                       }
 
-                      Text {
+                      PlainText {
                         id: todoText
                         Layout.fillWidth: true
                         Layout.alignment: Qt.AlignVCenter
                         visible: root.editingLine !== modelData.line
                         text: modelData.text
-                        textFormat: Text.PlainText
                         color: modelData.checked ? root.dim : root.foreground
-                        font.family: root.fontFamily
-                        font.pixelSize: Style.font.body
                         font.strikeout: modelData.checked === true
                         elide: Text.ElideRight
                         wrapMode: Text.NoWrap
                       }
 
-                      PanelActionButton {
+                      ActionButton {
                         id: deleteButton
                         Layout.alignment: Qt.AlignVCenter
                         property bool isHovered: false
@@ -926,7 +830,6 @@ Panel {
                         tooltipText: "Delete todo"
                         foreground: root.dim
                         hoverColor: root.urgent
-                        fontFamily: root.fontFamily
                         fontSize: Style.font.caption
                         size: Style.space(20)
                         onHovered: function(h) { isHovered = h }
@@ -979,12 +882,10 @@ Panel {
             }
           }
 
-          PanelActionButton {
+          ActionButton {
             iconText: "+"
             tooltipText: "Add todo"
             bordered: true
-            foreground: root.foreground
-            fontFamily: root.fontFamily
             onClicked: root.addTodo(false)
           }
         }
@@ -1036,21 +937,18 @@ Panel {
                   : "transparent"
                 radius: Math.max(2, Style.cornerRadius * 0.45)
 
-                Text {
+                PlainText {
                   anchors.left: parent.left
                   anchors.right: parent.right
                   anchors.verticalCenter: parent.verticalCenter
                   anchors.leftMargin: Style.spacing.controlPaddingX
                   anchors.rightMargin: Style.spacing.controlPaddingX
                   text: modelData.label
-                  textFormat: Text.PlainText
                   color: hovered
                     ? (modelData.action === "delete"
                       ? Style.hoverStateColor(root.urgent, root.urgent)
                       : Style.hoverStateColor(root.foreground, root.accent))
                     : (modelData.action === "delete" ? root.urgent : root.foreground)
-                  font.family: root.fontFamily
-                  font.pixelSize: Style.font.body
                   elide: Text.ElideRight
                 }
 
@@ -1062,7 +960,7 @@ Panel {
                   acceptedButtons: Qt.LeftButton
                   onClicked: {
                     if (modelData.action === "defer")
-                      root.deferTodo(root.todoMenuTodo)
+                      root.todoAction("deferTodo", root.todoMenuTodo)
                     else
                       root.deleteTodo(root.todoMenuTodo)
                   }

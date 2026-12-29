@@ -1,11 +1,6 @@
 // Pure parsing/formatting shared by BarWidget.qml and Panel.qml.
 
-/**
- * Parse a JSON status line into a normalized snapshot object.
- * @param {*} line - The input containing a JSON-encoded snapshot.
- * @return {Object|null} Normalized snapshot, or null for invalid input.
- */
-function parseLine(line) {
+function parseObject(line) {
   var text = String(line || "").trim();
   if (text === "") return null;
   var parsed;
@@ -14,28 +9,49 @@ function parseLine(line) {
   } catch (e) {
     return null;
   }
-  if (parsed === null || typeof parsed !== "object") return null;
+  return parsed !== null && typeof parsed === "object" ? parsed : null;
+}
+
+function count(value, fallback) {
+  return typeof value === "number" && isFinite(value) ? Math.max(0, Math.floor(value)) : fallback;
+}
+
+/** A snapshot with every field present; `fields` override the defaults. */
+function snapshot(fields) {
+  return Object.assign({
+    state: "ok",
+    date: "",
+    exists: false,
+    openCount: 0,
+    doneCount: 0,
+    todos: [],
+    carryOverCount: 0,
+    isToday: true,
+    templateName: "",
+    errorCode: "",
+    error: ""
+  }, fields);
+}
+
+/**
+ * Parse a JSON status line into a normalized snapshot object.
+ * @param {*} line - The input containing a JSON-encoded snapshot.
+ * @return {Object|null} Normalized snapshot, or null for invalid input.
+ */
+function parseLine(line) {
+  var parsed = parseObject(line);
+  if (!parsed) return null;
 
   var state = String(parsed.state || "");
   if (state !== "ok" && state !== "error") return null;
 
   if (state === "error") {
-    return {
+    return snapshot({
       state: "error",
-      date: "",
-      path: "",
-      exists: false,
-      openCount: 0,
-      doneCount: 0,
-      todos: [],
-      obsidianUri: "",
-      carryOverCount: 0,
       isToday: false,
-      templateName: "",
-      createdFromTemplate: false,
       errorCode: safeTodoText(parsed.errorCode) || "io",
       error: safeTodoText(parsed.error)
-    };
+    });
   }
 
   var todos = [];
@@ -60,45 +76,23 @@ function parseLine(line) {
     }
   }
 
-  var openCount = typeof parsed.openCount === "number" && isFinite(parsed.openCount)
-    ? Math.max(0, Math.floor(parsed.openCount))
-    : todos.filter(function(t) { return !t.checked; }).length;
-  var doneCount = typeof parsed.doneCount === "number" && isFinite(parsed.doneCount)
-    ? Math.max(0, Math.floor(parsed.doneCount))
-    : todos.filter(function(t) { return t.checked; }).length;
-  var carryOverCount = typeof parsed.carryOverCount === "number" && isFinite(parsed.carryOverCount)
-    ? Math.max(0, Math.floor(parsed.carryOverCount))
-    : 0;
-
-  return {
-    state: "ok",
+  var done = todos.filter(function(t) { return t.checked; }).length;
+  return snapshot({
     date: safeTodoText(parsed.date),
-    path: safeTodoText(parsed.path),
     exists: parsed.exists === true,
-    openCount: openCount,
-    doneCount: doneCount,
+    openCount: count(parsed.openCount, todos.length - done),
+    doneCount: count(parsed.doneCount, done),
     todos: todos,
-    obsidianUri: safeUri(parsed.obsidianUri),
-    carryOverCount: carryOverCount,
+    carryOverCount: count(parsed.carryOverCount, 0),
     isToday: parsed.isToday === true,
-    templateName: safeTodoText(parsed.templateName),
-    createdFromTemplate: parsed.createdFromTemplate === true,
-    errorCode: "",
-    error: ""
-  };
+    templateName: safeTodoText(parsed.templateName)
+  });
 }
 
 /** Parse `week` command JSON. */
 function parseWeekLine(line) {
-  var text = String(line || "").trim();
-  if (text === "") return null;
-  var parsed;
-  try {
-    parsed = JSON.parse(text);
-  } catch (e) {
-    return null;
-  }
-  if (!parsed || typeof parsed !== "object") return null;
+  var parsed = parseObject(line);
+  if (!parsed) return null;
   if (String(parsed.state || "") === "error") {
     return { state: "error", days: [], error: safeTodoText(parsed.error) };
   }
@@ -122,14 +116,6 @@ function parseWeekLine(line) {
 function safeTodoText(value) {
   if (typeof value !== "string") return "";
   return value.replace(/[\u0000-\u001f\u007f]/g, "");
-}
-
-function safeUri(value) {
-  if (typeof value !== "string") return "";
-  if (value.indexOf("obsidian://") !== 0) return "";
-  if (value.indexOf("<") !== -1 || value.indexOf(">") !== -1 || value.indexOf('"') !== -1)
-    return "";
-  return value;
 }
 
 function expandPath(path, home) {
@@ -225,12 +211,6 @@ function isVaultSetupError(status) {
 
 /**
  * Normalize a configured sort order to one of the four supported modes.
- *
- * The single source of truth: `BarWidget.qml` calls this instead of
- * re-implementing the mapping, so the fallback for an unrecognised value is
- * executable and covered by `model.test.mjs` rather than living in an
- * untestable `.qml` binding.
- *
  * @param {*} value - The raw setting.
  * @return {string} "default" | "newest" | "openFirst" | "alphabetical".
  */
@@ -329,35 +309,82 @@ function visibleTodos(status, openOnly, query, sortOrder) {
   return sortTodos(filtered, sortOrder);
 }
 
-function shiftDate(dateStr, deltaDays) {
-  var text = String(dateStr || "");
-  var m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(text);
-  if (!m) return "";
+function parseIsoDate(dateStr) {
+  var m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(dateStr || ""));
+  if (!m) return null;
   var d = new Date(Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3])));
-  if (isNaN(d.getTime())) return "";
-  d.setUTCDate(d.getUTCDate() + Number(deltaDays));
-  var y = d.getUTCFullYear();
-  var mo = d.getUTCMonth() + 1;
-  var day = d.getUTCDate();
+  return isNaN(d.getTime()) ? null : d;
+}
+
+function isoDate(y, mo, day) {
   return y + "-" + (mo < 10 ? "0" : "") + mo + "-" + (day < 10 ? "0" : "") + day;
+}
+
+function shiftDate(dateStr, deltaDays) {
+  var d = parseIsoDate(dateStr);
+  if (!d) return "";
+  d.setUTCDate(d.getUTCDate() + Number(deltaDays));
+  return isoDate(d.getUTCFullYear(), d.getUTCMonth() + 1, d.getUTCDate());
 }
 
 function todayIso() {
   var d = new Date();
-  var y = d.getFullYear();
-  var mo = d.getMonth() + 1;
-  var day = d.getDate();
-  return y + "-" + (mo < 10 ? "0" : "") + mo + "-" + (day < 10 ? "0" : "") + day;
+  return isoDate(d.getFullYear(), d.getMonth() + 1, d.getDate());
 }
 
 function weekdayShort(dateStr) {
-  var text = String(dateStr || "");
-  var m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(text);
-  if (!m) return "";
-  var d = new Date(Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3])));
-  if (isNaN(d.getTime())) return "";
+  var d = parseIsoDate(dateStr);
+  if (!d) return "";
   var names = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
   // getUTCDay: 0=Sun … convert to Mon-first
-  var idx = (d.getUTCDay() + 6) % 7;
-  return names[idx];
+  return names[(d.getUTCDay() + 6) % 7];
+}
+
+/** Error fields for a backend that failed on both binary candidates. */
+function backendFailure(lastError, arch) {
+  var isExecError = /exec format error|cannot execute binary file|No such file/i.test(lastError);
+  return {
+    state: "error",
+    errorCode: isExecError ? "exec_error" : "backend_error",
+    error: isExecError
+      ? "Backend cannot run on this architecture (" + arch + ")"
+      : "Backend failed to start"
+  };
+}
+
+var MIN_HEALTHY_RUN_MS = 10000;
+
+/**
+ * Classify a stopped watch process. `s` carries `started`, `deliberate`,
+ * `ranMs`, `binary` ("bundled" | "fallback" | ""), and the current
+ * `bundledFailed` / `fallbackFailed` latches.
+ *
+ * Returns `{ kind, delay, bundledFailed, fallbackFailed }` where `kind` is
+ * "deliberate" (leave state alone), "exited" (report, retry), "retry" (latch
+ * and try the other binary) or "exhausted" (both binaries failed).
+ */
+function watchExit(s) {
+  var out = {
+    kind: "deliberate",
+    delay: 0,
+    bundledFailed: s.bundledFailed,
+    fallbackFailed: s.fallbackFailed
+  };
+  if (s.deliberate && s.started) return out;
+  if (s.started && !(s.ranMs < MIN_HEALTHY_RUN_MS)) {
+    // A long run is not a broken binary, but an unexpected exit must not look
+    // healthy for the whole retry delay.
+    out.kind = "exited";
+    out.delay = 5000;
+    return out;
+  }
+  if (s.binary === "bundled") out.bundledFailed = true;
+  else if (s.binary === "fallback") out.fallbackFailed = true;
+  if (out.bundledFailed && out.fallbackFailed) {
+    out.kind = "exhausted";
+  } else {
+    out.kind = "retry";
+    out.delay = 2000;
+  }
+  return out;
 }
