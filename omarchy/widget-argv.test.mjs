@@ -86,3 +86,10 @@ test("the one argv carry (saving the setting) stays explicit", () => {
     "the settings save must be the only place the path is passed as an argument",
   );
 });
+
+test("every action Panel forwards exists on BarWidget", () => {
+  const panel = readFileSync(new URL("./Panel.qml", import.meta.url), "utf8");
+  const names = [...panel.matchAll(/root\.(?:call|todoAction|navigate)\("(\w+)"/g)].map((m) => m[1]);
+  assert.ok(names.length > 0, "no forwarded actions found in Panel.qml");
+  for (const name of names) includes(`function ${name}(`, `Panel.qml forwards to ${name}`);
+});

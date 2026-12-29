@@ -7,23 +7,14 @@ use std::time::{Duration, Instant};
 
 use common::{Dir, cli, json};
 
-struct Fixture(Dir);
-
-impl Drop for Fixture {
-    fn drop(&mut self) {
-        // Release the fake desktop handler even if an assertion fails.
-        let _ = fs::write(self.0.0.join("release"), "");
-    }
-}
-
 #[test]
 fn open_returns_while_desktop_handler_is_still_running() {
-    let fixture = Fixture(Dir::new());
-    let dir = &fixture.0;
+    let dir = Dir::new();
     fs::create_dir_all(dir.0.join("vault/.obsidian")).unwrap();
+    // The fake handler also exits once a failed test has removed `$TEST_DIR`.
     let launcher = dir.write(
         "xdg-open",
-        "#!/bin/sh\nprintf '%s' \"$1\" > \"$TEST_DIR/uri\"\nwhile [ ! -f \"$TEST_DIR/release\" ]; do /bin/sleep 0.05; done\n/usr/bin/touch \"$TEST_DIR/exited\"\n",
+        "#!/bin/sh\nprintf '%s' \"$1\" > \"$TEST_DIR/uri\"\nwhile [ ! -f \"$TEST_DIR/release\" ]; do [ -d \"$TEST_DIR\" ] || exit 0; /bin/sleep 0.05; done\n/usr/bin/touch \"$TEST_DIR/exited\"\n",
     );
     fs::set_permissions(&launcher, fs::Permissions::from_mode(0o755)).unwrap();
 

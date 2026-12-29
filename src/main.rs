@@ -60,7 +60,8 @@ struct LineArgs {
 struct DayArgs {
     #[arg(long)]
     date: Option<String>,
-    /// Markdown heading to filter or insert under (e.g. Todos)
+    /// Markdown heading to filter or insert under (e.g. Todos); inserts fall
+    /// back to the default Tasks/Todos placement when it is missing
     #[arg(long)]
     heading: Option<String>,
 }

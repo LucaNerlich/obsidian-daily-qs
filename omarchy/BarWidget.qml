@@ -78,10 +78,8 @@ BarWidget {
   // apart so switching days does not replace the shown todos early.
   property string viewDate: ""
   property var view: Model.snapshot()
-  // Bumped on every failed action response. A failure can repeat the identical
-  // state/error values, which emits no change signal, so the
-  // panel cannot detect it by watching those; this counter is monotonic, so its
-  // change handler always fires.
+  // Bumped on every failed view response so the panel can disarm its
+  // optimistic append counter.
   property int viewFailureSeq: 0
   property var weekDays: []
 

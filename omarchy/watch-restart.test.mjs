@@ -72,8 +72,18 @@ test("backend failures distinguish exec errors", () => {
   assert.equal(Model.backendFailure("", "x86_64").error, "Backend failed to start");
 });
 
-test("BarWidget arms the restart intent only for a running watch", () => {
+test("BarWidget arms the restart intent and applies the exit verdict", () => {
   const src = readFileSync(new URL("./BarWidget.qml", import.meta.url), "utf8");
-  assert.ok(src.includes("if (watchProc.running) root.watchRestarting = true"));
-  assert.ok(src.includes("Model.watchExit("));
+  for (const needle of [
+    "if (watchProc.running) root.watchRestarting = true",
+    "Model.watchExit(",
+    "root.watchBundledFailed = exit.bundledFailed",
+    "root.watchFallbackFailed = exit.fallbackFailed",
+    'if (exit.kind === "deliberate") return',
+    'root.patchStatus({ state: "error" })',
+    "watchRestartTimer.interval = exit.delay",
+  ]) {
+    assert.ok(src.includes(needle), `missing: ${needle}`);
+  }
+  assert.match(src, /Model\.watchExit\([\s\S]*?\n\s*root\.watchRestarting = false/);
 });

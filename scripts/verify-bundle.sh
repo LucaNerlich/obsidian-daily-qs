@@ -95,7 +95,9 @@ and commit omarchy/bin/obsidian-daily-qs-*{,.sha256} and .srcid with it."
   echo "verified ($arch): hash $committed, source id $actual_srcid, non-stripped"
 }
 
-grep -q '^strip = "debuginfo"' "$repo_root/Cargo.toml" || fail "Cargo.toml [profile.release] must set strip = \"debuginfo\" so nm can inspect the bundle"
+awk '/^\[/ { release = ($0 == "[profile.release]") }
+  release && /^strip = "debuginfo"$/ { ok = 1 }
+  END { exit !ok }' "$repo_root/Cargo.toml" || fail "Cargo.toml [profile.release] must set strip = \"debuginfo\" so nm can inspect the bundle"
 
 # Match the semantic `components = [...]` line, not any mention in a comment.
 toolchain_components="$(grep -E '^components[[:space:]]*=' "$repo_root/rust-toolchain.toml" || true)"
