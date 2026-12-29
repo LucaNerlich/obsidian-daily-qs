@@ -18,30 +18,16 @@
 # omarchy/bin/ — keeps the strict behavior.
 #
 # Usage: scripts/verify-bundle.sh [target-triple]
-#   With no argument, verifies (and rebuilds) all supported targets (used by
-#   `make verify-bundle` and the tag Release workflow).
-#   With a target-triple argument, scopes both the fast inspect checks and the
-#   rebuild-and-compare to just that target (used by CI's per-target matrix,
-#   where each runner only has its own musl target's std installed — cross-
-#   building the other target there produced a non-reproducible mismatch).
+#   With no argument, verifies all supported targets; otherwise only that one.
 set -euo pipefail
 
-repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-cargo_home="${CARGO_HOME:-$HOME/.cargo}"
-all_targets=("x86_64-unknown-linux-musl" "aarch64-unknown-linux-musl")
-if [[ $# -gt 0 ]]; then
-  targets=("$1")
-else
-  targets=("${all_targets[@]}")
-fi
+source "$(dirname "${BASH_SOURCE[0]}")/bundle-env.sh" "$@"
 bin_dir="$repo_root/omarchy/bin"
 
 fail() {
   echo "verify-bundle: $*" >&2
   exit 1
 }
-
-cd "$repo_root"
 
 # Set while a target's recorded source id trails the tree under
 # VERIFY_BUNDLE_ALLOW_STALE (see the header); read after the loop.
@@ -79,11 +65,6 @@ Run 'scripts/build-bundle.sh' and commit the binary, .sha256, and .srcid."
   actual_srcid="$("$repo_root/scripts/bundle-source-id.sh")"
   if [[ "$recorded_srcid" != "$actual_srcid" ]]; then
     if [[ "${VERIFY_BUNDLE_ALLOW_STALE:-}" == 1 ]]; then
-      # Bundles are refreshed only in the release PR (AGENTS.md), so CI
-      # accepts a trailing fingerprint for commits that leave omarchy/bin/
-      # alone. The recorded hash and the inspectability checks above still
-      # ran, and the rebuild below is skipped: it can only pass while the
-      # fingerprint is current.
       stale=1
       echo "verify-bundle: committed ELF trails the tracked source by design; the rebuild is deferred to the release PR" >&2
       echo "  recorded source id: $recorded_srcid" >&2
@@ -114,10 +95,9 @@ and commit omarchy/bin/obsidian-daily-qs-*{,.sha256} and .srcid with it."
   echo "verified ($arch): hash $committed, source id $actual_srcid, non-stripped"
 }
 
-if grep -Eq '^strip[[:space:]]*=[[:space:]]*(true|"symbols"|"all")' "$repo_root/Cargo.toml"; then
-  fail "Cargo.toml must not fully strip the release binary (use strip = \"debuginfo\")"
-fi
-grep -q '^strip = "debuginfo"' "$repo_root/Cargo.toml" || fail "Cargo.toml [profile.release] must set strip = \"debuginfo\" so nm can inspect the bundle"
+awk '/^\[/ { release = ($0 == "[profile.release]") }
+  release && /^strip = "debuginfo"$/ { ok = 1 }
+  END { exit !ok }' "$repo_root/Cargo.toml" || fail "Cargo.toml [profile.release] must set strip = \"debuginfo\" so nm can inspect the bundle"
 
 # Match the semantic `components = [...]` line, not any mention in a comment.
 toolchain_components="$(grep -E '^components[[:space:]]*=' "$repo_root/rust-toolchain.toml" || true)"
@@ -136,9 +116,7 @@ manifest_version="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1
 
 # The manifest is the contract the settings UI is generated from: every default
 # must have a schema field, and the widget must not read a setting the manifest
-# does not declare. That drift is invisible — it just drops a field from the
-# settings form — and it is exactly how the archive-folder setting came to be
-# unreachable in the UI (#57).
+# does not declare. Drift silently drops a field from the settings form.
 python3 - "$repo_root/manifest.json" "$repo_root/omarchy/BarWidget.qml" <<'PY' || fail "manifest settings drifted from the widget (see the message above)"
 import json, re, sys
 
@@ -184,9 +162,6 @@ fi
 tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
 
-# Same reproducibility flags the bundle was built with, so the rebuild
-# compares byte-for-byte; see scripts/bundle-env.sh.
-source "$repo_root/scripts/bundle-env.sh"
 bundle_env "${targets[@]}"
 export CARGO_TARGET_DIR="$tmp/target"
 

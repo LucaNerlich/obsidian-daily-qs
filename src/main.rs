@@ -5,10 +5,10 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use chrono::{Local, NaiveDate};
-use clap::{Parser, Subcommand};
+use clap::{Args, Parser, Subcommand};
 use serde::Deserialize;
 
-use obsidian_daily_qs::config::Vault;
+use obsidian_daily_qs::config::{Vault, VaultError};
 use obsidian_daily_qs::status::{Snapshot, State, WeekSummary};
 use obsidian_daily_qs::watch;
 use obsidian_daily_qs::{
@@ -46,16 +46,30 @@ struct Cli {
     command: Command,
 }
 
+#[derive(Args)]
+struct LineArgs {
+    #[arg(long)]
+    line: usize,
+    #[arg(long, conflicts_with = "stdin")]
+    expect_text: Option<String>,
+    #[arg(long)]
+    date: Option<String>,
+}
+
+#[derive(Args)]
+struct DayArgs {
+    #[arg(long)]
+    date: Option<String>,
+    /// Markdown heading to filter or insert under (e.g. Todos); inserts fall
+    /// back to the default Tasks/Todos placement when it is missing
+    #[arg(long)]
+    heading: Option<String>,
+}
+
 #[derive(Subcommand)]
 enum Command {
     /// Print one status snapshot as a single JSON line and exit
-    Status {
-        #[arg(long)]
-        date: Option<String>,
-        /// Only include todos under this markdown heading (e.g. Todos)
-        #[arg(long)]
-        heading: Option<String>,
-    },
+    Status(DayArgs),
     /// Stream today's status snapshots as JSON lines when the note changes
     Watch {
         #[arg(long)]
@@ -66,98 +80,49 @@ enum Command {
         /// Todo text (visible in process arguments; prefer --stdin from the widget)
         #[arg(long, conflicts_with = "stdin")]
         text: Option<String>,
-        #[arg(long)]
-        date: Option<String>,
         /// Nest under this 1-based todo line
         #[arg(long)]
         under_line: Option<usize>,
-        /// Insert under this markdown heading (e.g. Inbox); falls back to
-        /// the default Tasks/Todos placement when missing
-        #[arg(long)]
-        heading: Option<String>,
+        #[command(flatten)]
+        day: DayArgs,
     },
     /// Toggle a checkbox on the given 1-based source line
-    Toggle {
-        #[arg(long)]
-        line: usize,
-        #[arg(long, conflicts_with = "stdin")]
-        expect_text: Option<String>,
-        #[arg(long)]
-        date: Option<String>,
-    },
+    Toggle(LineArgs),
     /// Rewrite the text of a todo on the given line
     Edit {
-        #[arg(long)]
-        line: usize,
         /// New todo text (visible in process arguments; prefer --stdin)
         #[arg(long, conflicts_with = "stdin")]
         text: Option<String>,
-        #[arg(long, conflicts_with = "stdin")]
-        expect_text: Option<String>,
-        #[arg(long)]
-        date: Option<String>,
+        #[command(flatten)]
+        at: LineArgs,
     },
     /// Delete a todo (optionally with nested children)
     Delete {
-        #[arg(long)]
-        line: usize,
-        #[arg(long, conflicts_with = "stdin")]
-        expect_text: Option<String>,
+        #[command(flatten)]
+        at: LineArgs,
         #[arg(long, default_value_t = false)]
         with_children: bool,
-        #[arg(long)]
-        date: Option<String>,
     },
     /// Move a todo to the next day's note (creates that note if missing)
     Defer {
-        #[arg(long)]
-        line: usize,
-        #[arg(long, conflicts_with = "stdin")]
-        expect_text: Option<String>,
+        #[command(flatten)]
+        at: LineArgs,
         #[arg(long, default_value_t = false)]
         with_children: bool,
-        #[arg(long)]
-        date: Option<String>,
         /// Insert under this markdown heading in the destination note
         #[arg(long)]
         heading: Option<String>,
     },
     /// Indent a todo one level
-    Indent {
-        #[arg(long)]
-        line: usize,
-        #[arg(long, conflicts_with = "stdin")]
-        expect_text: Option<String>,
-        #[arg(long)]
-        date: Option<String>,
-    },
+    Indent(LineArgs),
     /// Outdent a todo one level
-    Outdent {
-        #[arg(long)]
-        line: usize,
-        #[arg(long, conflicts_with = "stdin")]
-        expect_text: Option<String>,
-        #[arg(long)]
-        date: Option<String>,
-    },
+    Outdent(LineArgs),
     /// Restore the previous note contents from the last mutation
     Undo,
     /// Print Mon–Sun open/done counts for the week containing `date`
-    Week {
-        #[arg(long)]
-        date: Option<String>,
-        /// Only count todos under this markdown heading (e.g. Todos)
-        #[arg(long)]
-        heading: Option<String>,
-    },
+    Week(DayArgs),
     /// Move the most recent previous daily note's still-open todos into the target day
-    CarryOver {
-        #[arg(long)]
-        date: Option<String>,
-        /// Insert carried todos under this markdown heading
-        #[arg(long)]
-        heading: Option<String>,
-    },
+    CarryOver(DayArgs),
     /// Create the daily note when missing, then open it in Obsidian
     Open {
         #[arg(long)]
@@ -178,26 +143,10 @@ enum Command {
 #[derive(Debug, Default, Clone, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct StdinFields {
-    #[serde(default)]
     text: Option<String>,
-    #[serde(default)]
     expect_text: Option<String>,
-    #[serde(default)]
     vault: Option<String>,
-    #[serde(default)]
     archive_folder: Option<String>,
-}
-
-impl StdinFields {
-    /// Vault root from the payload; empty means "not sent".
-    fn vault_path(&self) -> Option<PathBuf> {
-        empty_to_none(self.vault.clone()).map(PathBuf::from)
-    }
-
-    /// Archive pattern from the payload; empty means "not sent".
-    fn archive(&self) -> Option<String> {
-        empty_to_none(self.archive_folder.clone())
-    }
 }
 
 fn main() -> ExitCode {
@@ -206,18 +155,13 @@ fn main() -> ExitCode {
     // vault here, and a malformed payload must fail the command rather than
     // silently fall back to argv/env: a "no vault" fallback would read or
     // mutate the wrong vault.
-    let stdin_fields = if cli.stdin {
-        read_stdin_fields()
-    } else {
-        Ok(StdinFields::default())
+    let stdin_fields = match cli.stdin.then(read_stdin_fields).transpose() {
+        Ok(fields) => fields,
+        Err(err) => return command_error(&cli.command, err),
     };
-    if let Err(err) = &stdin_fields {
-        return command_error(&cli.command, err.clone());
-    }
-    let stdin_fields = stdin_fields.expect("checked above");
-    // `Some` exactly when --stdin asked for the payload, so the resolve_*
-    // helpers keep treating "no stdin" as "argv only".
-    let fields = cli.stdin.then_some(&stdin_fields);
+    // `Some` exactly when --stdin asked for the payload, so the field
+    // resolution keeps treating "no stdin" as "argv only".
+    let fields = stdin_fields.as_ref();
     if let Some(fields) = fields {
         let (takes_text, takes_expect) = command_fields(&cli.command);
         if let Err(err) = reject_unexpected(fields, takes_text, takes_expect) {
@@ -225,19 +169,51 @@ fn main() -> ExitCode {
         }
     }
     // Precedence: an explicit --vault wins over the payload, which wins over
-    // OBSIDIAN_VAULT_ROOT inside Vault::resolve.
-    let vault_arg = cli.vault.clone().or_else(|| stdin_fields.vault_path());
+    // OBSIDIAN_VAULT_ROOT inside Vault::resolve. Empty payload fields mean
+    // "not sent".
+    let vault_arg = cli.vault.or_else(|| {
+        fields
+            .and_then(|f| empty_to_none(f.vault.clone()))
+            .map(PathBuf::from)
+    });
     let archive_arg = cli
         .archive_folder
-        .clone()
-        .or_else(|| stdin_fields.archive());
+        .or_else(|| fields.and_then(|f| empty_to_none(f.archive_folder.clone())));
+    let resolve = || Vault::resolve(vault_arg.clone(), archive_arg.clone());
+    let run = |date: Option<String>, f: &SnapshotFn| {
+        emit(watch::snapshot_for(
+            resolve(),
+            parse_date(date).map(Some),
+            f,
+        ))
+    };
+    let on_line = |at: LineArgs, f: &LineFn| {
+        let expect_text = empty_to_none(match fields {
+            Some(fields) => fields.expect_text.clone(),
+            None => at.expect_text,
+        });
+        run(at.date, &|vault, d| {
+            f(vault, d, at.line, expect_text.as_deref())
+        })
+    };
+    // Resolve `text` before any vault lookup so `missing text` comes first.
+    let text = match &cli.command {
+        Command::Add { text, .. } | Command::Edit { text, .. } => {
+            let resolved = match fields {
+                Some(fields) => non_empty_field(fields.text.clone(), "text"),
+                None => non_empty_field(text.clone(), "--text"),
+            };
+            match resolved {
+                Ok(text) => text,
+                Err(err) => return command_error(&cli.command, err),
+            }
+        }
+        _ => String::new(),
+    };
     match cli.command {
-        Command::Status { date, heading } => emit(run(
-            vault_arg,
-            archive_arg,
-            |vault, d| read_snapshot_filtered(vault, d, heading.as_deref()),
-            date,
-        )),
+        Command::Status(DayArgs { date, heading }) => run(date, &|vault, d| {
+            read_snapshot_filtered(vault, d, heading.as_deref())
+        }),
         Command::Watch { heading } => {
             watch::watch(vault_arg, archive_arg, heading);
             // The restart heuristic watches the child, not its status; a
@@ -245,139 +221,55 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         Command::Add {
-            text,
-            date,
             under_line,
-            heading,
-        } => emit(match resolve_text(text, fields) {
-            Ok(text) => run(
-                vault_arg,
-                archive_arg,
-                |vault, d| add_todo_under(vault, d, &text, under_line, heading.as_deref()),
-                date,
-            ),
-            Err(err) => Snapshot::error_with_code(err, "io"),
+            day: DayArgs { date, heading },
+            ..
+        } => run(date, &|vault, d| {
+            add_todo_under(vault, d, &text, under_line, heading.as_deref())
         }),
-        Command::Toggle {
-            line,
-            expect_text,
-            date,
-        } => emit(match resolve_expect_text(expect_text, fields) {
-            Ok(expect_text) => run(
-                vault_arg,
-                archive_arg,
-                |vault, d| toggle_todo(vault, d, line, expect_text.as_deref()),
-                date,
-            ),
-            Err(err) => Snapshot::error_with_code(err, "io"),
-        }),
-        Command::Edit {
-            line,
-            text,
-            expect_text,
-            date,
-        } => emit(match resolve_edit_fields(text, expect_text, fields) {
-            Ok((text, expect_text)) => run(
-                vault_arg,
-                archive_arg,
-                |vault, d| edit_todo(vault, d, line, expect_text.as_deref(), &text),
-                date,
-            ),
-            Err(err) => Snapshot::error_with_code(err, "io"),
-        }),
-        Command::Delete {
-            line,
-            expect_text,
-            with_children,
-            date,
-        } => emit(match resolve_expect_text(expect_text, fields) {
-            Ok(expect_text) => run(
-                vault_arg,
-                archive_arg,
-                |vault, d| delete_todo(vault, d, line, expect_text.as_deref(), with_children),
-                date,
-            ),
-            Err(err) => Snapshot::error_with_code(err, "io"),
-        }),
+        Command::Toggle(at) => on_line(at, &toggle_todo),
+        Command::Edit { at, .. } => on_line(at, &|v, d, l, e| edit_todo(v, d, l, e, &text)),
+        Command::Delete { at, with_children } => {
+            on_line(at, &|v, d, l, e| delete_todo(v, d, l, e, with_children))
+        }
         Command::Defer {
-            line,
-            expect_text,
+            at,
             with_children,
-            date,
             heading,
-        } => emit(match resolve_expect_text(expect_text, fields) {
-            Ok(expect_text) => run(
-                vault_arg,
-                archive_arg,
-                |vault, d| {
-                    defer_todo(
-                        vault,
-                        d,
-                        line,
-                        expect_text.as_deref(),
-                        with_children,
-                        heading.as_deref(),
-                    )
-                },
-                date,
-            ),
-            Err(err) => Snapshot::error_with_code(err, "io"),
+        } => on_line(at, &|v, d, l, e| {
+            defer_todo(v, d, l, e, with_children, heading.as_deref())
         }),
-        Command::Indent {
-            line,
-            expect_text,
-            date,
-        } => emit(match resolve_expect_text(expect_text, fields) {
-            Ok(expect_text) => run(
-                vault_arg,
-                archive_arg,
-                |vault, d| set_indent(vault, d, line, expect_text.as_deref(), 1),
-                date,
-            ),
-            Err(err) => Snapshot::error_with_code(err, "io"),
-        }),
-        Command::Outdent {
-            line,
-            expect_text,
-            date,
-        } => emit(match resolve_expect_text(expect_text, fields) {
-            Ok(expect_text) => run(
-                vault_arg,
-                archive_arg,
-                |vault, d| set_indent(vault, d, line, expect_text.as_deref(), -1),
-                date,
-            ),
-            Err(err) => Snapshot::error_with_code(err, "io"),
-        }),
-        Command::Undo => emit(match Vault::resolve(vault_arg, archive_arg) {
-            Ok(vault) => match undo_last(&vault) {
-                Ok(snap) => snap,
-                Err(err) => Snapshot::error_with_code(err.to_string(), err.error_code()),
-            },
-            Err(err) => Snapshot::error_with_code(err.to_string(), err.error_code()),
-        }),
-        Command::Week { date, heading } => {
-            let out = match Vault::resolve(vault_arg, archive_arg) {
+        Command::Indent(at) => on_line(at, &|v, d, l, e| set_indent(v, d, l, e, 1)),
+        Command::Outdent(at) => on_line(at, &|v, d, l, e| set_indent(v, d, l, e, -1)),
+        Command::Undo => emit(
+            resolve()
+                .and_then(|vault| undo_last(&vault))
+                .unwrap_or_else(Snapshot::from),
+        ),
+        Command::Week(DayArgs { date, heading }) => {
+            let out = match resolve() {
                 Ok(vault) => match parse_date(date) {
-                    Ok(d) => match week_summary_filtered(&vault, d, heading.as_deref()) {
-                        Ok(w) => w,
-                        Err(err) => WeekSummary::error(err.to_string(), err.error_code()),
-                    },
+                    Ok(d) => {
+                        week_summary_filtered(&vault, d, heading.as_deref()).unwrap_or_else(|err| {
+                            WeekSummary::error(err.to_string(), err.error_code())
+                        })
+                    }
                     Err(err) => WeekSummary::error(err, "io"),
                 },
                 Err(err) => WeekSummary::error(err.to_string(), err.error_code()),
             };
             emit_json(&out, matches!(out.state, State::Error))
         }
-        Command::CarryOver { date, heading } => emit(run(
-            vault_arg,
-            archive_arg,
-            |vault, d| carry_over(vault, d, heading.as_deref()),
-            date,
-        )),
-        Command::Open { date } => emit(run(vault_arg, archive_arg, open_in_obsidian, date)),
+        Command::CarryOver(DayArgs { date, heading }) => {
+            run(date, &|vault, d| carry_over(vault, d, heading.as_deref()))
+        }
+        Command::Open { date } => run(date, &open_in_obsidian),
     }
 }
+
+type SnapshotFn<'a> = dyn Fn(&Vault, NaiveDate) -> Result<Snapshot, VaultError> + 'a;
+type LineFn<'a> =
+    dyn Fn(&Vault, NaiveDate, usize, Option<&str>) -> Result<Snapshot, VaultError> + 'a;
 
 fn read_stdin_fields() -> Result<StdinFields, String> {
     let mut buf = String::new();
@@ -393,27 +285,18 @@ fn read_stdin_fields() -> Result<StdinFields, String> {
     // body would decode positionally and a mistyped expectation would be
     // silently dropped, exactly the bug this guard exists to prevent.
     let value: serde_json::Value =
-        serde_json::from_str(trimmed).map_err(|_| stdin_shape_error(0, 0))?;
+        serde_json::from_str(trimmed).map_err(|_| STDIN_SHAPE_ERROR.to_string())?;
     if !value.is_object() {
-        return Err(stdin_shape_error(0, 0));
+        return Err(STDIN_SHAPE_ERROR.into());
     }
     // Never format serde's error verbatim: its type errors quote the offending
     // value, which can be the user's private todo text, and this message is
     // surfaced by the widget.
-    serde_json::from_value(value).map_err(|err| stdin_shape_error(err.line(), err.column()))
+    serde_json::from_value(value).map_err(|_| STDIN_SHAPE_ERROR.into())
 }
 
-fn stdin_shape_error(line: usize, column: usize) -> String {
-    let where_ = if line > 0 {
-        format!(" (line {line}, column {column})")
-    } else {
-        String::new()
-    };
-    format!(
-        "invalid stdin JSON: expected an object with \
-         `vault`/`archiveFolder`/`text`/`expectText`{where_}"
-    )
-}
+const STDIN_SHAPE_ERROR: &str = "invalid stdin JSON: expected an object with \
+     `vault`/`archiveFolder`/`text`/`expectText`";
 
 /// Which todo fields each command accepts from the payload. The transport
 /// fields (`vault`, `archiveFolder`) are accepted everywhere; a payload that
@@ -423,16 +306,16 @@ fn command_fields(command: &Command) -> (bool, bool) {
     match command {
         Command::Add { .. } => (true, false),
         Command::Edit { .. } => (true, true),
-        Command::Toggle { .. }
+        Command::Toggle(_)
         | Command::Delete { .. }
         | Command::Defer { .. }
-        | Command::Indent { .. }
-        | Command::Outdent { .. } => (false, true),
-        Command::Status { .. }
+        | Command::Indent(_)
+        | Command::Outdent(_) => (false, true),
+        Command::Status(_)
         | Command::Watch { .. }
-        | Command::Week { .. }
+        | Command::Week(_)
         | Command::Undo
-        | Command::CarryOver { .. }
+        | Command::CarryOver(_)
         | Command::Open { .. } => (false, false),
     }
 }
@@ -471,7 +354,7 @@ fn reject_unexpected(
 /// [`WeekSummary`], everything else with a [`Snapshot`].
 fn command_error(command: &Command, message: String) -> ExitCode {
     match command {
-        Command::Week { .. } => {
+        Command::Week(_) => {
             let out = WeekSummary::error(message, "io");
             emit_json(&out, true)
         }
@@ -479,74 +362,14 @@ fn command_error(command: &Command, message: String) -> ExitCode {
     }
 }
 
-fn resolve_text(text: Option<String>, fields: Option<&StdinFields>) -> Result<String, String> {
-    match fields {
-        Some(fields) => non_empty_field(fields.text.clone(), "text"),
-        None => non_empty_field(text, "--text"),
-    }
-}
-
-fn resolve_expect_text(
-    expect_text: Option<String>,
-    fields: Option<&StdinFields>,
-) -> Result<Option<String>, String> {
-    match fields {
-        Some(fields) => Ok(empty_to_none(fields.expect_text.clone())),
-        None => Ok(empty_to_none(expect_text)),
-    }
-}
-
-fn resolve_edit_fields(
-    text: Option<String>,
-    expect_text: Option<String>,
-    fields: Option<&StdinFields>,
-) -> Result<(String, Option<String>), String> {
-    match fields {
-        Some(fields) => Ok((
-            non_empty_field(fields.text.clone(), "text")?,
-            empty_to_none(fields.expect_text.clone()),
-        )),
-        None => Ok((non_empty_field(text, "--text")?, empty_to_none(expect_text))),
-    }
-}
-
 fn non_empty_field(value: Option<String>, name: &str) -> Result<String, String> {
-    match value.map(|s| s.trim().to_string()) {
-        Some(s) if !s.is_empty() => Ok(s),
-        _ => Err(format!("missing {name}")),
-    }
+    empty_to_none(value).ok_or_else(|| format!("missing {name}"))
 }
 
 fn empty_to_none(value: Option<String>) -> Option<String> {
-    value.and_then(|s| {
-        let trimmed = s.trim();
-        if trimmed.is_empty() {
-            None
-        } else {
-            Some(trimmed.to_string())
-        }
-    })
-}
-
-fn run<F>(
-    vault_arg: Option<PathBuf>,
-    archive_arg: Option<String>,
-    f: F,
-    date: Option<String>,
-) -> Snapshot
-where
-    F: FnOnce(&Vault, NaiveDate) -> Result<Snapshot, obsidian_daily_qs::VaultError>,
-{
-    match Vault::resolve(vault_arg, archive_arg) {
-        Ok(vault) => match parse_date(date) {
-            Ok(d) => match f(&vault, d) {
-                Ok(snap) => snap,
-                Err(err) => Snapshot::error_with_code(err.to_string(), err.error_code()),
-            },
-            Err(err) => Snapshot::error_with_code(err, "io"),
-        },
-        Err(err) => Snapshot::error_with_code(err.to_string(), err.error_code()),
-    }
+    value
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
 }
 
 fn parse_date(date: Option<String>) -> Result<NaiveDate, String> {

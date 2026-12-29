@@ -1,32 +1,54 @@
-#![cfg(unix)]
-
 //! Carry-over moves todos between two notes. Because the undo record is a
 //! single slot, it has to name *both* notes: recording only the target let one
 //! undo remove the carried copy while the source stayed emptied, so the todos
 //! lived in neither note.
 
+mod common;
+
 use std::fs;
+use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
-use std::process::Command;
+use std::process::Output;
 
-struct Dir(PathBuf);
+use common::{Dir, cli, json, run, text};
 
-impl Drop for Dir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
+const YESTERDAY: &str = "# 2026-10-14\n\n- [ ] leftover from yesterday\n";
+
+/// A vault inside its own temp dir, with a per-test undo file beside it.
+struct Fixture {
+    dir: Dir,
+    vault: PathBuf,
+    undo_file: PathBuf,
+}
+
+impl Fixture {
+    fn new() -> Self {
+        let dir = Dir::new();
+        let vault = dir.0.join("vault");
+        fs::create_dir_all(&vault).unwrap();
+        let undo_file = dir.0.join("undo.json");
+        Self {
+            dir,
+            vault,
+            undo_file,
+        }
     }
-}
 
-fn tmp_dir(name: &str) -> Dir {
-    let dir =
-        std::env::temp_dir().join(format!("obsidian-carry-over-{name}-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir).unwrap();
-    Dir(dir)
-}
+    fn run(&self, args: &[&str]) -> Output {
+        let mut cmd = cli(&["--vault", self.vault.to_str().unwrap()]);
+        cmd.args(args)
+            .env("OBSIDIAN_DAILY_QS_UNDO_PATH", &self.undo_file);
+        run(&mut cmd, None)
+    }
 
-fn bin() -> &'static str {
-    env!("CARGO_BIN_EXE_obsidian-daily-qs")
+    fn note(&self, rel: &str) -> String {
+        self.dir.read(&format!("vault/{rel}"))
+    }
+
+    fn undo(&self) {
+        let undone = self.run(&["undo"]);
+        assert!(undone.status.success(), "undo failed: {}", text(&undone));
+    }
 }
 
 /// A failed source removal leaves the vault half-moved: the target holds the
@@ -34,146 +56,85 @@ fn bin() -> &'static str {
 /// the removal must survive so one undo repairs it.
 #[test]
 fn a_failed_removal_keeps_the_undo_record_and_can_be_repaired() {
-    use std::os::unix::fs::PermissionsExt;
-
-    let dir = tmp_dir("failed-removal");
-    let vault = dir.0.join("vault");
-    fs::create_dir_all(vault.join(".obsidian")).unwrap();
-    fs::write(
-        vault.join(".obsidian/daily-notes.json"),
+    let f = Fixture::new();
+    f.dir.write(
+        "vault/.obsidian/daily-notes.json",
         r#"{"folder":"Daily","format":"YYYY-MM-DD"}"#,
-    )
-    .unwrap();
-    let today = vault.join("Daily/2026-10-15.md");
-    fs::create_dir_all(today.parent().unwrap()).unwrap();
-    fs::write(&today, "# 2026-10-15\n").unwrap();
+    );
+    f.dir.write("vault/Daily/2026-10-15.md", "# 2026-10-15\n");
 
     // The source is an archived note, so it can sit in a directory that is not
     // writable while the target stays writable.
-    let archive = vault.join("_archive");
-    fs::create_dir_all(&archive).unwrap();
-    let yesterday = archive.join("2026-10-14.md");
-    fs::write(
-        &yesterday,
-        "# 2026-10-14\n\n- [ ] leftover from yesterday\n",
-    )
-    .unwrap();
-
-    let undo_file = dir.0.join("undo.json");
-    let run = |args: &[&str]| {
-        Command::new(bin())
-            .args(["--vault", vault.to_str().unwrap()])
-            .args(args)
-            .env("OBSIDIAN_DAILY_QS_UNDO_PATH", &undo_file)
-            .output()
-            .unwrap()
-    };
+    f.dir.write("vault/_archive/2026-10-14.md", YESTERDAY);
+    let archive = f.vault.join("_archive");
 
     fs::set_permissions(&archive, fs::Permissions::from_mode(0o555)).unwrap();
-    let carried = run(&[
+    let carried = f.run(&[
         "carry-over",
         "--date",
         "2026-10-15",
         "--archive-folder",
         "_archive",
     ]);
-    let snap: serde_json::Value = serde_json::from_slice(&carried.stdout).unwrap();
+    let snap = json(&carried);
     assert_eq!(
         snap["state"], "error",
         "the removal should have failed: {snap}"
     );
     assert!(
-        undo_file.is_file(),
+        f.undo_file.is_file(),
         "the record must survive a failed removal, otherwise the half-move cannot be undone"
     );
     fs::set_permissions(&archive, fs::Permissions::from_mode(0o755)).unwrap();
 
     // The half-move is visible — the target has the copy — and one undo puts the
     // vault back to its pre-carry state.
-    assert!(fs::read_to_string(&today).unwrap().contains("leftover"));
-    let undone = run(&["undo"]);
+    assert!(f.note("Daily/2026-10-15.md").contains("leftover"));
+    f.undo();
     assert!(
-        undone.status.success(),
-        "undo failed: {}",
-        String::from_utf8_lossy(&undone.stderr)
-    );
-    assert!(
-        fs::read_to_string(&yesterday)
-            .unwrap()
+        f.note("_archive/2026-10-14.md")
             .contains("leftover from yesterday"),
         "undo must leave the source note as it was"
     );
     assert!(
-        !fs::read_to_string(&today).unwrap().contains("leftover"),
+        !f.note("Daily/2026-10-15.md").contains("leftover"),
         "undo must remove the carried copy from the target"
     );
 }
 
 #[test]
 fn carry_over_then_undo_restores_both_notes() {
-    let dir = tmp_dir("undo");
-    let vault = dir.0.join("vault");
-    fs::create_dir_all(&vault).unwrap();
-    // Per-test undo file: never the process-global slot.
-    let undo_file = dir.0.join("undo.json");
+    let f = Fixture::new();
+    f.dir.write("vault/2026-10-14.md", YESTERDAY);
+    f.dir.write("vault/2026-10-15.md", "# 2026-10-15\n");
+    let has = |rel| f.note(rel).contains("leftover from yesterday");
 
-    let yesterday = vault.join("2026-10-14.md");
-    let today = vault.join("2026-10-15.md");
-    fs::write(
-        &yesterday,
-        "# 2026-10-14\n\n- [ ] leftover from yesterday\n",
-    )
-    .unwrap();
-    fs::write(&today, "# 2026-10-15\n").unwrap();
-
-    let run = |args: &[&str]| {
-        Command::new(bin())
-            .args(["--vault", vault.to_str().unwrap()])
-            .args(args)
-            .env("OBSIDIAN_DAILY_QS_UNDO_PATH", &undo_file)
-            .output()
-            .unwrap()
-    };
-
-    let carried = run(&["carry-over", "--date", "2026-10-15"]);
+    let carried = f.run(&["carry-over", "--date", "2026-10-15"]);
     assert!(
         carried.status.success(),
         "carry-over failed: {}",
-        String::from_utf8_lossy(&carried.stderr)
+        text(&carried)
     );
-    let snap: serde_json::Value = serde_json::from_slice(&carried.stdout).unwrap();
+    let snap = json(&carried);
     assert_eq!(snap["state"], "ok");
     assert_eq!(snap["openCount"], 1, "the todo should have been carried");
     assert!(
-        fs::read_to_string(&today)
-            .unwrap()
-            .contains("leftover from yesterday"),
+        has("2026-10-15.md"),
         "carried todo missing from the target note"
     );
     assert!(
-        !fs::read_to_string(&yesterday)
-            .unwrap()
-            .contains("leftover from yesterday"),
+        !has("2026-10-14.md"),
         "carry-over must remove the todo from the source note"
     );
 
     // One undo restores both notes.
-    let undone = run(&["undo"]);
+    f.undo();
     assert!(
-        undone.status.success(),
-        "undo failed: {}",
-        String::from_utf8_lossy(&undone.stderr)
-    );
-    assert!(
-        fs::read_to_string(&yesterday)
-            .unwrap()
-            .contains("leftover from yesterday"),
+        has("2026-10-14.md"),
         "undo must put the todo back in the source note"
     );
     assert!(
-        !fs::read_to_string(&today)
-            .unwrap()
-            .contains("leftover from yesterday"),
+        !has("2026-10-15.md"),
         "undo must remove the carried copy from the target note"
     );
 }

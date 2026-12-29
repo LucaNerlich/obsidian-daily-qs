@@ -87,13 +87,9 @@ jobs:
   # that the bundled ELF matches the reviewed source. Do not add `needs:`
   # here. The tag Release workflow re-runs the same script in strict mode.
   #
-  # Bundles are refreshed only in the release PR (see AGENTS.md), so a commit
-  # that leaves omarchy/bin/ alone may carry a bundle whose source fingerprint
-  # trails src/. Those commits still get the integrity attestation (recorded
-  # hash, non-stripped, inspectable) but skip the byte-for-byte rebuild, which
-  # can only pass while the fingerprint is current. Any commit that edits
-  # omarchy/bin/ itself — and any bundle that is current — is verified
-  # strictly.
+  # Commits that leave omarchy/bin/ alone may carry a stale bundle (AGENTS.md):
+  # they get the integrity attestation and skip the rebuild. Everything else
+  # is verified strictly.
   verify-bundle:
     name: marketplace bundle (inspectable, reproducible)
     strategy:
@@ -147,11 +143,8 @@ jobs:
         with:
           key: verify-bundle-${{ matrix.target }}
 
-      # Only rebuild this job's own target: each runner only has that one
-      # target's std installed above, and cross-building the other arch's
-      # target here is exactly what produced a mismatched, non-reproducible
-      # binary in practice (the cross-built output doesn't byte-match a
-      # native build of the same source).
+      # Only rebuild this job's own target: a cross-built binary does not
+      # byte-match the native build.
       - name: Rebuild and compare byte-for-byte
         if: steps.bundle-mode.outputs.strict == 'true'
         run: scripts/verify-bundle.sh ${{ matrix.target }}

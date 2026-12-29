@@ -1,35 +1,13 @@
 #!/usr/bin/env bash
 # Reproducibly build the bundled backends and record their hashes.
 #
-# The output binaries are byte-for-byte reproducible regardless of where the
-# checkout or the cargo registry live, because the only machine-specific
-# paths that would otherwise leak into the artifact (the registry path and
-# the workspace path) are remapped to fixed relative prefixes. The musl
-# targets are linked with rust-lld so the build works on hosts that do not
-# have a native musl gcc cross toolchain installed.
+# Reproducibility flags live in scripts/bundle-env.sh.
 #
 # Usage: scripts/build-bundle.sh [target-triple]
-#   With no argument, builds all supported targets (used by `make bundle`,
-#   where a local dev machine typically has both musl targets installed).
-#   With a target-triple argument, builds only that target (used by CI, where
-#   each matrix job only has its own musl target's std installed, and cross-
-#   building the other one there would produce a non-reproducible binary).
+#   With no argument, builds all supported targets; otherwise only that one.
 set -euo pipefail
 
-repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-cargo_home="${CARGO_HOME:-$HOME/.cargo}"
-all_targets=("x86_64-unknown-linux-musl" "aarch64-unknown-linux-musl")
-if [[ $# -gt 0 ]]; then
-  targets=("$1")
-else
-  targets=("${all_targets[@]}")
-fi
-
-cd "$repo_root"
-
-# The reproducibility flags are shared with verify-bundle.sh so the rebuild
-# compares byte-for-byte; see scripts/bundle-env.sh.
-source "$repo_root/scripts/bundle-env.sh"
+source "$(dirname "${BASH_SOURCE[0]}")/bundle-env.sh" "$@"
 bundle_env "${targets[@]}"
 
 for target in "${targets[@]}"; do

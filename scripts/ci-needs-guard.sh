@@ -12,26 +12,24 @@
 set -euo pipefail
 
 file="${1:?usage: ci-needs-guard.sh <workflow.yml>}"
-here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 if [[ ! -f "$file" ]]; then
   echo "cannot check the verify-bundle job: $file does not exist"
   exit 0
 fi
 
-tmp="$(mktemp)"
-trap 'rm -f "$tmp"' EXIT
-# Normalise line endings so a CRLF checkout cannot hide the job or its keys.
-tr -d '\r' < "$file" > "$tmp"
+# One pass over the file. CR is stripped so a CRLF checkout cannot hide the
+# job or its keys. Only an explicit "clean" verdict passes.
+verdict="$(awk '
+  { gsub(/\r/, "") }
+  /^  "?verify-bundle"?:/ { seen = 1; in_job = 1; next }
+  in_job && /^  [A-Za-z0-9_-]+:/ { in_job = 0 }
+  in_job && /^    needs:/ { found = 1 }
+  END { print (!seen ? "missing" : found ? "needs" : "clean") }
+' "$file" || true)"
 
-if ! grep -qE '^  "?verify-bundle"?:' "$tmp"; then
-  echo "CI job verify-bundle is not defined in $file (renamed or moved?); the needs: guard cannot be evaluated"
-  exit 0
-fi
-
-if awk -f "$here/ci-needs-guard.awk" "$tmp"; then
-  echo "CI job verify-bundle must not use needs: (a failed format check must not skip this attestation)"
-  exit 0
-fi
-
-exit 1
+case "$verdict" in
+  clean) exit 1 ;;
+  needs) echo "CI job verify-bundle must not use needs: (a failed format check must not skip this attestation)" ;;
+  *) echo "CI job verify-bundle is not defined in $file (renamed or moved?); the needs: guard cannot be evaluated" ;;
+esac

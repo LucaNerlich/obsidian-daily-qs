@@ -11,78 +11,36 @@ pub fn format_moment(pattern: &str, date: NaiveDate) -> Result<String, String> {
         return Err("format is empty".into());
     }
     let mut out = String::with_capacity(pattern.len() + 8);
-    let bytes = pattern.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        if let Some((token, len)) = match_token(&pattern[i..]) {
-            out.push_str(&render_token(token, date)?);
-            i += len;
-            continue;
+    let mut rest = pattern;
+    while let Some(c) = rest.chars().next() {
+        if let Some(&(token, spec)) = TOKENS.iter().find(|(t, _)| rest.starts_with(t)) {
+            match token {
+                // chrono's `%Y`/`%y` differ outside 0..=9999.
+                "YYYY" => out.push_str(&format!("{:04}", date.year())),
+                "YY" => out.push_str(&format!("{:02}", date.year() % 100)),
+                _ => out.push_str(&date.format(spec).to_string()),
+            }
+            rest = &rest[token.len()..];
+        } else {
+            out.push(c);
+            rest = &rest[c.len_utf8()..];
         }
-        out.push(pattern[i..].chars().next().unwrap());
-        i += pattern[i..].chars().next().unwrap().len_utf8();
     }
     Ok(out)
 }
 
-fn match_token(rest: &str) -> Option<(&'static str, usize)> {
-    const TOKENS: &[&str] = &[
-        "YYYY", "MMMM", "dddd", "ddd", "MMM", "YY", "MM", "DD", "M", "D",
-    ];
-    for token in TOKENS {
-        if rest.starts_with(token) {
-            return Some((token, token.len()));
-        }
-    }
-    None
-}
-
-fn render_token(token: &str, date: NaiveDate) -> Result<String, String> {
-    Ok(match token {
-        "YYYY" => format!("{:04}", date.year()),
-        "YY" => format!("{:02}", date.year() % 100),
-        "MMMM" => month_name(date.month())?.to_string(),
-        "MMM" => month_name(date.month())?[..3].to_string(),
-        "MM" => format!("{:02}", date.month()),
-        "M" => date.month().to_string(),
-        "DD" => format!("{:02}", date.day()),
-        "D" => date.day().to_string(),
-        "dddd" => weekday_name(date)?.to_string(),
-        "ddd" => weekday_name(date)?[..3].to_string(),
-        other => return Err(format!("unsupported token {other}")),
-    })
-}
-
-fn month_name(month: u32) -> Result<&'static str, String> {
-    Ok(match month {
-        1 => "January",
-        2 => "February",
-        3 => "March",
-        4 => "April",
-        5 => "May",
-        6 => "June",
-        7 => "July",
-        8 => "August",
-        9 => "September",
-        10 => "October",
-        11 => "November",
-        12 => "December",
-        _ => return Err(format!("invalid month {month}")),
-    })
-}
-
-fn weekday_name(date: NaiveDate) -> Result<&'static str, String> {
-    Ok(match date.weekday().num_days_from_monday() {
-        0 => "Monday",
-        1 => "Tuesday",
-        2 => "Wednesday",
-        3 => "Thursday",
-        4 => "Friday",
-        5 => "Saturday",
-        6 => "Sunday",
-        _ => return Err("invalid weekday".into()),
-    })
-}
+const TOKENS: &[(&str, &str)] = &[
+    ("YYYY", ""),
+    ("MMMM", "%B"),
+    ("dddd", "%A"),
+    ("ddd", "%a"),
+    ("MMM", "%b"),
+    ("YY", ""),
+    ("MM", "%m"),
+    ("DD", "%d"),
+    ("M", "%-m"),
+    ("D", "%-d"),
+];
 
 #[cfg(test)]
 mod tests {

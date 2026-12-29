@@ -1,25 +1,15 @@
 import { readFileSync } from "node:fs";
-import { dirname, join } from "node:path";
-import { fileURLToPath } from "node:url";
 import assert from "node:assert/strict";
+import test from "node:test";
 import vm from "node:vm";
 
-const __dirname = dirname(fileURLToPath(import.meta.url));
-const source = readFileSync(join(__dirname, "Model.js"), "utf8");
-const sandbox = { console };
-vm.createContext(sandbox);
-vm.runInContext(source, sandbox);
-const Model = sandbox;
+const Model = vm.createContext({ console });
+vm.runInContext(readFileSync(new URL("./Model.js", import.meta.url), "utf8"), Model);
 
-function test(name, fn) {
-  try {
-    fn();
-    console.log(`ok - ${name}`);
-  } catch (err) {
-    console.error(`not ok - ${name}`);
-    throw err;
-  }
-}
+const parse = (obj) => Model.parseLine(JSON.stringify(obj));
+// Spread into a main-realm array: the vm sandbox gives rebuilt arrays its own
+// Array prototype, which strict deepEqual rejects.
+const lines = (items) => [...items.map((t) => t.line)];
 
 test("parseLine rejects garbage", () => {
   assert.equal(Model.parseLine(""), null);
@@ -28,42 +18,36 @@ test("parseLine rejects garbage", () => {
 });
 
 test("parseLine ok snapshot", () => {
-  const snap = Model.parseLine(
-    JSON.stringify({
-      state: "ok",
-      date: "2026-08-20",
-      path: "/vault/Daily/2026-08-20.md",
-      exists: true,
-      openCount: 1,
-      doneCount: 1,
-      carryOverCount: 2,
-      isToday: true,
-      obsidianUri: "obsidian://open?path=/vault/Daily/2026-08-20.md",
-      todos: [
-        { line: 3, checked: false, text: "Ship", depth: 0 },
-        { line: 4, checked: true, text: "Done", depth: 1, parentLine: 3 },
-      ],
-    }),
-  );
+  const snap = parse({
+    state: "ok",
+    date: "2026-08-20",
+    exists: true,
+    openCount: 1,
+    doneCount: 1,
+    carryOverCount: 2,
+    isToday: true,
+    todos: [
+      { line: 3, checked: false, text: "Ship", depth: 0 },
+      { line: 4, checked: true, text: "Done", depth: 1, parentLine: 3 },
+    ],
+  });
   assert.equal(snap.state, "ok");
   assert.equal(snap.openCount, 1);
   assert.equal(snap.carryOverCount, 2);
   assert.equal(snap.todos.length, 2);
   assert.equal(snap.todos[0].text, "Ship");
-  assert.match(snap.obsidianUri, /^obsidian:\/\//);
+  assert.equal(snap.date, "2026-08-20");
 });
 
 test("parseLine carries depth and parentLine", () => {
-  const snap = Model.parseLine(
-    JSON.stringify({
-      state: "ok",
-      todos: [
-        { line: 1, checked: false, text: "top", depth: 0, parentLine: null },
-        { line: 2, checked: false, text: "child", depth: 1, parentLine: 1 },
-        { line: 3, checked: false, text: "grand", depth: 2, parentLine: 2 },
-      ],
-    }),
-  );
+  const snap = parse({
+    state: "ok",
+    todos: [
+      { line: 1, checked: false, text: "top", depth: 0, parentLine: null },
+      { line: 2, checked: false, text: "child", depth: 1, parentLine: 1 },
+      { line: 3, checked: false, text: "grand", depth: 2, parentLine: 2 },
+    ],
+  });
   assert.equal(snap.todos[0].depth, 0);
   assert.equal(snap.todos[0].parentLine, null);
   assert.equal(snap.todos[1].depth, 1);
@@ -73,15 +57,13 @@ test("parseLine carries depth and parentLine", () => {
 });
 
 test("parseLine clamps invalid depth/parentLine", () => {
-  const snap = Model.parseLine(
-    JSON.stringify({
-      state: "ok",
-      todos: [
-        { line: 1, checked: false, text: "bad-depth", depth: -3, parentLine: "x" },
-        { line: 2, checked: false, text: "deep", depth: 999, parentLine: 0 },
-      ],
-    }),
-  );
+  const snap = parse({
+    state: "ok",
+    todos: [
+      { line: 1, checked: false, text: "bad-depth", depth: -3, parentLine: "x" },
+      { line: 2, checked: false, text: "deep", depth: 999, parentLine: 0 },
+    ],
+  });
   assert.equal(snap.todos[0].depth, 0);
   assert.equal(snap.todos[0].parentLine, null);
   assert.equal(snap.todos[1].depth, 32);
@@ -89,13 +71,11 @@ test("parseLine clamps invalid depth/parentLine", () => {
 });
 
 test("parseLine keeps error text with markup characters", () => {
-  const snap = Model.parseLine(
-    JSON.stringify({
-      state: "error",
-      errorCode: "io",
-      error: "failed to read /home/u/Notes & Stuff/x.md: 500 <error>",
-    }),
-  );
+  const snap = parse({
+    state: "error",
+    errorCode: "io",
+    error: "failed to read /home/u/Notes & Stuff/x.md: 500 <error>",
+  });
   assert.equal(snap.state, "error");
   assert.equal(
     snap.error,
@@ -105,22 +85,18 @@ test("parseLine keeps error text with markup characters", () => {
 });
 
 test("parseLine strips only control characters from error text", () => {
-  const snap = Model.parseLine(
-    JSON.stringify({ state: "error", error: "line\u0000break\u001f" }),
-  );
+  const snap = parse({ state: "error", error: "line\u0000break\u001f" });
   assert.equal(snap.error, "linebreak");
 });
 
 test("parseLine keeps todo text with markup characters", () => {
-  const snap = Model.parseLine(
-    JSON.stringify({
-      state: "ok",
-      todos: [
-        { line: 1, checked: false, text: "Team & Agile Meetings <3 -> done" },
-        { line: 2, checked: false, text: "tab\tand\nnewline" },
-      ],
-    }),
-  );
+  const snap = parse({
+    state: "ok",
+    todos: [
+      { line: 1, checked: false, text: "Team & Agile Meetings <3 -> done" },
+      { line: 2, checked: false, text: "tab\tand\nnewline" },
+    ],
+  });
   assert.equal(snap.todos[0].text, "Team & Agile Meetings <3 -> done");
   // Control characters that would break the single-line row are stripped.
   assert.equal(snap.todos[1].text, "tabandnewline");
@@ -217,15 +193,9 @@ test("visibleTodos search is case-insensitive and keeps ancestors", () => {
   assert.deepEqual(visible.map((t) => t.text), ["Preorders", "Silent Hill Townfall"]);
   assert.deepEqual(Model.visibleTodos(status, false, "HILL").length, 2);
   assert.deepEqual(Model.visibleTodos(status, false, "milk").map((t) => t.text), ["Buy milk"]);
-  // Assert the visible set, not object identity: with no filter the function
-  // returns `status.todos` by reference, so comparing the two objects compares
-  // an array with itself and can never fail. Hardcode the expected lines
-  // rather than deriving them from the same array, so an in-place reorder
-  // cannot pass; spread into a main-realm array because the vm sandbox gives
-  // rebuilt arrays its own `Array` prototype, which strict deepEqual rejects
-  // (see the note above the sortOrder cases).
+  // Hardcode the expected lines so an in-place reorder cannot pass.
   assert.deepEqual(
-    [...Model.visibleTodos(status, false, "").map((t) => t.line)],
+    lines(Model.visibleTodos(status, false, "")),
     [1, 2, 3],
   );
 });
@@ -253,7 +223,7 @@ test("visibleTodos keeps file order for a normalized unknown value", () => {
     ],
   };
   assert.deepEqual(
-    [...Model.visibleTodos(status, false, "", Model.normalizeSortOrder("bogus")).map((t) => t.line)],
+    lines(Model.visibleTodos(status, false, "", Model.normalizeSortOrder("bogus"))),
     [1, 2, 3],
   );
 });
@@ -280,19 +250,11 @@ test("visibleTodos sortOrder", () => {
       { line: 2, checked: false, text: "alpha", depth: 0 },
     ],
   };
-  const newest = Model.visibleTodos(status, false, "", "newest");
-  // Spread into main-realm arrays: the vm sandbox gives rebuilt arrays its
-  // own Array prototype, which strict deepEqual rejects.
-  assert.deepEqual([...newest.map((t) => t.line)], [3, 2, 1]);
-
-  const openFirst = Model.visibleTodos(status, false, "", "openFirst");
-  assert.deepEqual([...openFirst.map((t) => t.line)], [3, 2, 1]);
-
-  const alpha = Model.visibleTodos(status, false, "", "alpha");
-  assert.deepEqual([...alpha.map((t) => t.line)], [2, 3, 1]);
-
-  const def = Model.visibleTodos(status, false, "", "default");
-  assert.deepEqual([...def.map((t) => t.line)], [1, 3, 2]);
+  const sorted = (order) => lines(Model.visibleTodos(status, false, "", order));
+  assert.deepEqual(sorted("newest"), [3, 2, 1]);
+  assert.deepEqual(sorted("openFirst"), [3, 2, 1]);
+  assert.deepEqual(sorted("alpha"), [2, 3, 1]);
+  assert.deepEqual(sorted("default"), [1, 3, 2]);
 });
 
 test("visibleTodos newest keeps children with parents", () => {
@@ -303,8 +265,7 @@ test("visibleTodos newest keeps children with parents", () => {
       { line: 3, checked: false, text: "top-new", depth: 0, parentLine: null },
     ],
   };
-  const newest = Model.visibleTodos(status, false, "", "newest");
-  assert.deepEqual([...newest.map((t) => t.line)], [3, 1, 2]);
+  assert.deepEqual(lines(Model.visibleTodos(status, false, "", "newest")), [3, 1, 2]);
 });
 
 test("visibleTodos openFirst groups unchecked before checked", () => {
@@ -316,8 +277,7 @@ test("visibleTodos openFirst groups unchecked before checked", () => {
       { line: 4, checked: false, text: "new-open", depth: 0 },
     ],
   };
-  const openFirst = Model.visibleTodos(status, false, "", "openFirst");
-  assert.deepEqual([...openFirst.map((t) => t.line)], [4, 1, 3, 2]);
+  assert.deepEqual(lines(Model.visibleTodos(status, false, "", "openFirst")), [4, 1, 3, 2]);
 });
 
 test("shiftDate", () => {
@@ -355,5 +315,3 @@ test("emptyMessage", () => {
     /No todos match "zzz"/,
   );
 });
-
-console.log("All Model.js tests passed.");

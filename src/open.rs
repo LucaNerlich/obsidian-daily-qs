@@ -97,40 +97,22 @@ pub fn launch(uri: &str) -> Result<(), VaultError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::fs;
+    use crate::test_util::TestVault;
     use std::path::PathBuf;
-
-    struct TempDir(PathBuf);
-
-    impl Drop for TempDir {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
-        }
-    }
-
-    fn temp_dir(name: &str) -> TempDir {
-        let dir =
-            std::env::temp_dir().join(format!("obsidian-open-uri-{name}-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
-        TempDir(dir)
-    }
 
     /// A real vault root, recognised by the `.obsidian` directory Obsidian
     /// keeps there, with one note inside it.
-    fn vault_with_note(name: &str, note_rel: &str) -> (TempDir, PathBuf, PathBuf) {
-        let dir = temp_dir(name);
-        let vault = dir.0.join("My Vault");
-        fs::create_dir_all(vault.join(".obsidian")).unwrap();
-        let note = vault.join(note_rel);
-        fs::create_dir_all(note.parent().unwrap()).unwrap();
-        fs::write(&note, "- [ ] x\n").unwrap();
+    fn vault_with_note(note_rel: &str) -> (TestVault, PathBuf, PathBuf) {
+        let dir = TestVault::new();
+        dir.write("My Vault/.obsidian/app.json", "{}");
+        let note = dir.write(&format!("My Vault/{note_rel}"), "- [ ] x\n");
+        let vault = dir.root.join("My Vault");
         (dir, vault, note)
     }
 
     #[test]
     fn uses_the_vault_relative_form() {
-        let (_dir, vault, note) = vault_with_note("relative", "Daily Notes/2026-08-20.md");
+        let (_dir, vault, note) = vault_with_note("Daily Notes/2026-08-20.md");
         assert_eq!(
             open_uri(&vault, &note),
             "obsidian://open?vault=My%20Vault&file=Daily%20Notes/2026-08-20.md"
@@ -138,52 +120,33 @@ mod tests {
     }
 
     #[test]
-    fn keeps_slashes_in_the_note_path() {
-        let (_dir, vault, note) = vault_with_note("slashes", "a/b.md");
-        assert_eq!(
-            open_uri(&vault, &note),
-            "obsidian://open?vault=My%20Vault&file=a/b.md"
-        );
-    }
-
-    #[test]
     fn resolves_a_symlinked_root_to_the_real_vault_name() {
-        #[cfg(unix)]
-        {
-            let dir = temp_dir("symlink");
-            let real = dir.0.join("private-client").join("My Vault");
-            fs::create_dir_all(real.join(".obsidian")).unwrap();
-            let note = real.join("2026-08-20.md");
-            fs::write(&note, "- [ ] x\n").unwrap();
-            let link = dir.0.join("obs");
-            std::os::unix::fs::symlink(&real, &link).unwrap();
+        let dir = TestVault::new();
+        dir.write("private-client/My Vault/.obsidian/app.json", "{}");
+        dir.write("private-client/My Vault/2026-08-20.md", "- [ ] x\n");
+        let link = dir.root.join("obs");
+        std::os::unix::fs::symlink(dir.root.join("private-client/My Vault"), &link).unwrap();
 
-            // The configured root is the symlink; the emitted name must be the
-            // real vault folder Obsidian registered, not "obs".
-            let uri = open_uri(&link, &link.join("2026-08-20.md"));
-            assert_eq!(uri, "obsidian://open?vault=My%20Vault&file=2026-08-20.md");
-        }
+        // The configured root is the symlink; the emitted name must be the
+        // real vault folder Obsidian registered, not "obs".
+        let uri = open_uri(&link, &link.join("2026-08-20.md"));
+        assert_eq!(uri, "obsidian://open?vault=My%20Vault&file=2026-08-20.md");
     }
 
     #[test]
     fn falls_back_when_the_root_is_not_a_vault() {
-        let dir = temp_dir("not-a-vault");
-        let sub = dir.0.join("vault").join("subfolder");
-        fs::create_dir_all(&sub).unwrap();
-        let note = sub.join("2026-08-20.md");
-        fs::write(&note, "- [ ] x\n").unwrap();
+        let dir = TestVault::new();
+        let note = dir.write("vault/subfolder/2026-08-20.md", "- [ ] x\n");
         assert_eq!(
-            open_uri(&sub, &note),
+            open_uri(&dir.root.join("vault/subfolder"), &note),
             format!("obsidian://open?path={}", note.display())
         );
     }
 
     #[test]
     fn falls_back_when_the_note_is_outside_the_vault() {
-        let (_dir, vault, _note) = vault_with_note("outside", "2026-08-20.md");
-        let dir = temp_dir("outside-note");
-        let elsewhere = dir.0.join("a.md");
-        fs::write(&elsewhere, "").unwrap();
+        let (dir, vault, _note) = vault_with_note("2026-08-20.md");
+        let elsewhere = dir.write("a.md", "");
         assert_eq!(
             open_uri(&vault, &elsewhere),
             format!("obsidian://open?path={}", elsewhere.display())

@@ -5,14 +5,18 @@
 # Byte-for-byte reproducibility depends on both scripts exporting the exact
 # same flags. The remap-path-prefix entries keep the checkout path and the
 # cargo registry path out of the artifact, and rust-lld lets a musl build work
-# on a host that has no musl gcc cross toolchain. When the two copies drift
-# (for example a new --remap-path-prefix added to only one), the release gate
-# fails with a misleading "toolchain/flags drift" message for a binary that is
-# actually correct, and refresh-bundle artifacts stop verifying — so the
-# definition lives here once.
+# on a host that has no musl gcc cross toolchain.
 #
-# Usage: source this file after assigning `repo_root` and `cargo_home`, then:
+# Usage: source this file with the caller's arguments. It sets `repo_root`,
+# `cargo_home` and `targets` (the given triple, or every supported one) and
+# changes into `repo_root`. Before building, call:
 #   bundle_env <target-triple>...
+repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cargo_home="${CARGO_HOME:-$HOME/.cargo}"
+targets=("x86_64-unknown-linux-musl" "aarch64-unknown-linux-musl")
+if [[ $# -gt 0 ]]; then targets=("$1"); fi
+cd "$repo_root"
+
 bundle_env() {
   # Same literal layout as the original inline blocks: the backslash-newline
   # is a line continuation, so the value is "<pre> --remap... --remap...".

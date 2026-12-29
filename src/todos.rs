@@ -12,9 +12,7 @@ use crate::config::{DailyNotesConfig, Vault, VaultError};
 use crate::open;
 use crate::status::{Snapshot, TodoItem};
 
-// Compiled once per process. These are used on every parse and on every
-// candidate day of the carry-over/style lookbacks, so rebuilding them per call
-// meant dozens of compilations per poll of the always-on bar widget.
+// Compiled once per process; parsing runs on every poll of the bar widget.
 
 static CHECKBOX_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^(\s*)([-*+])\s+\[([ xX])\](\s+)(.*)$").expect("checkbox regex"));
@@ -26,24 +24,10 @@ static TASKS_HEADING_RE: LazyLock<Regex> = LazyLock::new(|| {
 
 /// Matcher for markdown ATX headings (up to 3 leading spaces, optional closing
 /// hashes). Shared by the heading filter and the insert path so both agree on
-/// which lines delimit a section — previously the read side had its own,
-/// stricter pattern, so `  ## Tasks` or `# Tasks #` was a section to insert
-/// into but not one to display.
+/// which lines delimit a section.
 static ANY_HEADING_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"^ {0,3}(#{1,6})[ \t]+(.*?)(?:[ \t]+#+)?[ \t]*$").expect("heading regex")
 });
-
-fn checkbox_re() -> &'static Regex {
-    &CHECKBOX_RE
-}
-
-fn tasks_heading_re() -> &'static Regex {
-    &TASKS_HEADING_RE
-}
-
-fn any_heading_re() -> &'static Regex {
-    &ANY_HEADING_RE
-}
 
 #[derive(Default)]
 struct FenceScanner {
@@ -114,7 +98,6 @@ fn indent_level(indent: &str) -> usize {
 /// preceding todo at a shallower depth. An indented first todo has no parent
 /// and is treated as top-level.
 pub fn parse_todos(content: &str) -> Vec<TodoItem> {
-    let re = checkbox_re();
     let lines: Vec<&str> = content.lines().collect();
     let fenced = fence_mask(&lines);
     let mut todos = Vec::new();
@@ -125,7 +108,7 @@ pub fn parse_todos(content: &str) -> Vec<TodoItem> {
         if fenced[idx] {
             continue;
         }
-        let Some(caps) = re.captures(line) else {
+        let Some(caps) = CHECKBOX_RE.captures(line) else {
             continue;
         };
         let line_no = idx + 1;
@@ -158,15 +141,9 @@ pub fn read_snapshot(vault: &Vault, date: NaiveDate) -> Result<Snapshot, VaultEr
     read_snapshot_filtered(vault, date, None)
 }
 
-/// Resolve the path of `date`'s note: the live daily-notes folder wins, but a
-/// note manually moved into the archive folder configured via
-/// `--archive-folder` / the `archiveFolder` bar setting is still found.
-fn resolved_note_path(
-    vault: &Vault,
-    config: &DailyNotesConfig,
-    date: NaiveDate,
-) -> Result<PathBuf, VaultError> {
-    Ok(vault.daily_note_paths(config, date)?.resolved)
+fn read_note(path: &Path) -> Result<String, VaultError> {
+    fs::read_to_string(path)
+        .map_err(|e| VaultError::Io(format!("failed to read {}: {e}", path.display())))
 }
 
 /// Like [`read_snapshot`], but when `heading` is set only todos under a
@@ -178,12 +155,11 @@ pub fn read_snapshot_filtered(
     heading: Option<&str>,
 ) -> Result<Snapshot, VaultError> {
     let config = vault.daily_notes_config()?;
-    let path = resolved_note_path(vault, &config, date)?;
+    let path = vault.resolved_note_path(&config, date)?;
     let date_str = date.format("%Y-%m-%d").to_string();
     let path_str = path.display().to_string();
     let todos = if path.exists() {
-        let content = fs::read_to_string(&path)
-            .map_err(|e| VaultError::Io(format!("failed to read {}: {e}", path.display())))?;
+        let content = read_note(&path)?;
         let all = parse_todos(&content);
         filter_todos_by_heading(&content, all, heading)
     } else {
@@ -206,41 +182,13 @@ fn filter_todos_by_heading(
     let want_l = want.to_lowercase();
     let lines: Vec<&str> = content.lines().collect();
     let fenced = fence_mask(&lines);
-    let heading_re = any_heading_re();
-    // Inclusive start / exclusive end as 1-based file line numbers.
-    let mut ranges: Vec<(usize, usize)> = Vec::new();
-    let mut i = 0usize;
-    while i < lines.len() {
-        if !fenced[i]
-            && let Some(caps) = heading_re.captures(lines[i])
-        {
-            let level = caps[1].len();
-            let title = caps[2].trim().to_lowercase();
-            if title == want_l {
-                // Content under heading starts at the next line (1-based: i+2).
-                let start = i + 2;
-                let mut j = i + 1;
-                while j < lines.len() {
-                    if !fenced[j]
-                        && let Some(next) = heading_re.captures(lines[j])
-                        && next[1].len() <= level
-                    {
-                        break;
-                    }
-                    j += 1;
-                }
-                // j is 0-based exclusive end index → 1-based exclusive = j+1
-                ranges.push((start, j + 1));
-            }
-        }
-        i += 1;
-    }
-    if ranges.is_empty() {
-        return Vec::new();
-    }
+    let ranges: Vec<(usize, usize)> = (0..lines.len())
+        .filter(|&i| !fenced[i] && heading_is(lines[i], &want_l))
+        .filter_map(|i| section_range_from(&lines, &fenced, i))
+        .collect();
     todos
         .into_iter()
-        .filter(|t| ranges.iter().any(|(a, b)| t.line >= *a && t.line < *b))
+        .filter(|t| ranges.iter().any(|&(a, b)| (a..b).contains(&(t.line - 1))))
         .collect()
 }
 
@@ -254,7 +202,7 @@ fn enrich_snapshot(
     snap.obsidian_uri = Some(open::open_uri(vault.root(), path));
     let today = chrono::Local::now().date_naive();
     snap.is_today = Some(date == today);
-    snap.carry_over_count = Some(carry_source_count(vault, config, date)?.unwrap_or(0));
+    snap.carry_over_count = Some(carry_source(vault, config, date)?.map_or(0, |(_, count)| count));
     if let Some(name) = config.template.clone() {
         snap.template_name = Some(name);
         let has_template = vault.template_path(config).is_some_and(|p| p.exists());
@@ -280,7 +228,7 @@ fn carry_source(
         let Some(prev) = date.checked_sub_days(chrono::Days::new(offset)) else {
             break;
         };
-        let count = open_todo_count(vault, config, prev)?;
+        let count = open_todo_items(vault, config, prev)?.len();
         if count > 0 {
             return Ok(Some((prev, count)));
         }
@@ -288,51 +236,19 @@ fn carry_source(
     Ok(None)
 }
 
-fn carry_source_count(
-    vault: &Vault,
-    config: &DailyNotesConfig,
-    date: NaiveDate,
-) -> Result<Option<usize>, VaultError> {
-    Ok(carry_source(vault, config, date)?.map(|(_, count)| count))
-}
-
-fn open_todo_count(
-    vault: &Vault,
-    config: &DailyNotesConfig,
-    date: NaiveDate,
-) -> Result<usize, VaultError> {
-    let path = resolved_note_path(vault, config, date)?;
-    if !path.exists() {
-        return Ok(0);
-    }
-    let content = fs::read_to_string(&path)
-        .map_err(|e| VaultError::Io(format!("failed to read {}: {e}", path.display())))?;
-    Ok(parse_todos(&content).iter().filter(|t| !t.checked).count())
-}
-
-struct OpenTodo {
-    depth: usize,
-    text: String,
-}
-
 fn open_todo_items(
     vault: &Vault,
     config: &DailyNotesConfig,
     date: NaiveDate,
-) -> Result<Vec<OpenTodo>, VaultError> {
-    let path = resolved_note_path(vault, config, date)?;
+) -> Result<Vec<TodoItem>, VaultError> {
+    let path = vault.resolved_note_path(config, date)?;
     if !path.exists() {
         return Ok(Vec::new());
     }
-    let content = fs::read_to_string(&path)
-        .map_err(|e| VaultError::Io(format!("failed to read {}: {e}", path.display())))?;
+    let content = read_note(&path)?;
     Ok(parse_todos(&content)
         .into_iter()
         .filter(|t| !t.checked)
-        .map(|t| OpenTodo {
-            depth: t.depth,
-            text: t.text,
-        })
         .collect())
 }
 
@@ -356,13 +272,10 @@ fn move_open_from_previous(
     date: NaiveDate,
     heading: Option<&str>,
 ) -> Result<usize, VaultError> {
-    // Create the target note up front without rolling over: otherwise
-    // add_todo_lines's ensure_note would create it here and re-enter this
-    // function. That nested run finished completely (appending the items and
-    // emptying the source note) before the outer add_todo_lines appended
-    // the same lines again — duplicating every carried todo.
+    // Create the target note up front without rolling over, so add_todo_lines
+    // cannot re-enter this function and append every carried todo twice.
     let config = vault.daily_notes_config()?;
-    let path = resolved_note_path(vault, &config, date)?;
+    let path = vault.resolved_note_path(&config, date)?;
     create_note_if_missing(vault, &config, &path, date)?;
     let Some((prev, _)) = carry_source(vault, &config, date)? else {
         return Ok(0);
@@ -380,20 +293,18 @@ fn move_open_from_previous(
             .map(|t| t.text)
             .collect()
     };
-    let to_move: Vec<(usize, String)> = items
+    let to_move: Vec<(usize, bool, String)> = items
         .iter()
         .filter(|item| !existing.contains(&item.text))
-        .map(|item| (item.depth, item.text.clone()))
+        .map(|item| (item.depth, false, item.text.clone()))
         .collect();
 
     // Read both notes' pre-mutation contents before touching anything: a read
     // failure must leave the vault untouched, and the undo record needs both
     // bodies to restore them together.
-    let prev_path = resolved_note_path(vault, &config, prev)?;
-    let prev_before = fs::read_to_string(&prev_path)
-        .map_err(|e| VaultError::Io(format!("failed to read {}: {e}", prev_path.display())))?;
-    let target_before = fs::read_to_string(&path)
-        .map_err(|e| VaultError::Io(format!("failed to read {}: {e}", path.display())))?;
+    let prev_path = vault.resolved_note_path(&config, prev)?;
+    let prev_before = read_note(&prev_path)?;
+    let target_before = read_note(&path)?;
 
     if !to_move.is_empty()
         && let Err(e) = add_todo_lines(vault, date, &to_move, heading)
@@ -402,13 +313,9 @@ fn move_open_from_previous(
         crate::undo::discard();
         return Err(e);
     }
-    // Record both notes *before* the source is touched. The append above
-    // recorded the target alone, so a single undo used to empty the target while
-    // the source had already been emptied — the todos ended up in neither note.
-    // Writing the pair here covers the success path and both interruption
-    // points: a crash between this record and the removal, and a removal that
-    // fails, both leave a record that restores the vault, so the removal failure
-    // below must not discard it.
+    // Record both notes *before* the source is touched, so one undo restores
+    // the pair. The record is deliberately kept if the removal below fails:
+    // the vault is then half-moved and undo is the repair.
     crate::undo::record_before_multi(
         vault,
         date,
@@ -430,11 +337,6 @@ fn move_open_from_previous(
             .map(|t| (t.depth, t.text))
             .collect()
     };
-    // The record above is deliberately kept on failure: the vault is then
-    // half-moved (the target holds the carried copies and the source still does
-    // too), and one undo is the repair. Discarding it — as an earlier draft did
-    // — removed the only way back and reported "nothing to undo" exactly when it
-    // was needed.
     let budget = removal_budget(
         items.iter().map(|item| item.text.as_str()),
         target_open.iter().map(|(_, text)| text.as_str()),
@@ -478,12 +380,11 @@ fn remove_todos(
     budget: &std::collections::HashMap<String, usize>,
 ) -> Result<(), VaultError> {
     let config = vault.daily_notes_config()?;
-    let path = resolved_note_path(vault, &config, date)?;
+    let path = vault.resolved_note_path(&config, date)?;
     if !path.exists() {
         return Ok(());
     }
-    let content = fs::read_to_string(&path)
-        .map_err(|e| VaultError::Io(format!("failed to read {}: {e}", path.display())))?;
+    let content = read_note(&path)?;
     let mut remaining = budget.clone();
     // Walk the candidates from the last line to the first, so the budget is
     // spent on the deepest lines: when two lines share both text and nesting,
@@ -538,7 +439,7 @@ pub fn open_in_obsidian(vault: &Vault, date: NaiveDate) -> Result<Snapshot, Vaul
 /// move unfinished todos out of the previous day.
 fn prepare_note_for_open(vault: &Vault, date: NaiveDate) -> Result<Snapshot, VaultError> {
     let config = vault.daily_notes_config()?;
-    let path = resolved_note_path(vault, &config, date)?;
+    let path = vault.resolved_note_path(&config, date)?;
     create_note_if_missing(vault, &config, &path, date)?;
     read_snapshot(vault, date)
 }
@@ -575,8 +476,6 @@ pub fn ensure_note(
     heading: Option<&str>,
 ) -> Result<bool, VaultError> {
     let created = create_note_if_missing(vault, config, path, date)?;
-    // First access of a new day: pull the most recent previous open todos
-    // into the fresh note and leave the source with only its done todos.
     // Plain note creation carries no rollover, so this cannot re-enter itself.
     if created {
         move_open_from_previous(vault, date, heading)?;
@@ -604,15 +503,6 @@ fn expand_template(raw: &str, date: NaiveDate) -> String {
 /// that todo and insert immediately after it (the `heading` is ignored in
 /// that case). Otherwise the todo is inserted under `heading` when it names
 /// an existing markdown section, falling back to the default placement.
-pub fn add_todo(
-    vault: &Vault,
-    date: NaiveDate,
-    text: &str,
-    heading: Option<&str>,
-) -> Result<Snapshot, VaultError> {
-    add_todo_under(vault, date, text, None, heading)
-}
-
 pub fn add_todo_under(
     vault: &Vault,
     date: NaiveDate,
@@ -620,26 +510,19 @@ pub fn add_todo_under(
     under_line: Option<usize>,
     heading: Option<&str>,
 ) -> Result<Snapshot, VaultError> {
-    let text = text.trim();
-    if text.is_empty() {
-        return Err(VaultError::Io("todo text is empty".into()));
-    }
-    if text.contains('\n') || text.contains('\r') {
-        return Err(VaultError::Io("todo text must be a single line".into()));
-    }
+    let text = todo_text(text)?;
     match under_line {
         None => {
-            add_todo_lines(vault, date, &[(0, text.to_string())], heading)?;
+            add_todo_lines(vault, date, &[(0, false, text.to_string())], heading)?;
         }
         Some(parent_line) => {
             if parent_line == 0 {
                 return Err(VaultError::Io("under-line must be >= 1".into()));
             }
             let config = vault.daily_notes_config()?;
-            let path = resolved_note_path(vault, &config, date)?;
+            let path = vault.resolved_note_path(&config, date)?;
             ensure_note(vault, &config, &path, date, heading)?;
-            let content = fs::read_to_string(&path)
-                .map_err(|e| VaultError::Io(format!("failed to read {}: {e}", path.display())))?;
+            let content = read_note(&path)?;
             let todos = parse_todos(&content);
             let parent = todos
                 .iter()
@@ -655,6 +538,17 @@ pub fn add_todo_under(
         }
     }
     read_snapshot(vault, date)
+}
+
+fn todo_text(text: &str) -> Result<&str, VaultError> {
+    let text = text.trim();
+    if text.is_empty() {
+        return Err(VaultError::Io("todo text is empty".into()));
+    }
+    if text.contains('\n') || text.contains('\r') {
+        return Err(VaultError::Io("todo text must be a single line".into()));
+    }
+    Ok(text)
 }
 
 /// How checkbox lists are laid out in this vault's recent daily notes.
@@ -674,21 +568,26 @@ const DEFAULT_TODO_STYLE: TodoStyle = TodoStyle {
 /// Look back this many calendar days when the current note has no list yet.
 const TODO_STYLE_LOOKBACK_DAYS: u64 = 14;
 
-/// Append the given `(depth, text)` todos as indented `- [ ] …` lines.
+/// Append the given `(depth, checked, text)` todos as indented checkbox lines.
 /// Depths are clamped so each line nests at most one level deeper than the
 /// previous inserted line. When `heading` names an existing markdown section,
 /// items are inserted there; otherwise the default placement applies.
 fn add_todo_lines(
     vault: &Vault,
     date: NaiveDate,
-    items: &[(usize, String)],
+    items: &[(usize, bool, String)],
     heading: Option<&str>,
 ) -> Result<(), VaultError> {
-    let formatted: Vec<(usize, bool, String)> = items
-        .iter()
-        .map(|(depth, text)| (*depth, false, text.clone()))
-        .collect();
-    add_checkbox_lines(vault, date, &formatted, true, heading)
+    let config = vault.daily_notes_config()?;
+    // Resolve first so archived notes are edited in place instead of
+    // spawning a live duplicate when the live path is missing.
+    let path = vault.resolved_note_path(&config, date)?;
+    ensure_note(vault, &config, &path, date, heading)?;
+    let content = read_note(&path)?;
+    let lines = format_checkbox_lines(items);
+    let style = infer_todo_style(vault, &config, date, &content);
+    let next = insert_todo_lines(&content, &lines, style, heading);
+    write_atomic_with_undo(vault, date, &path, &content, &next)
 }
 
 fn format_checkbox_lines(items: &[(usize, bool, String)]) -> Vec<String> {
@@ -705,34 +604,6 @@ fn format_checkbox_lines(items: &[(usize, bool, String)]) -> Vec<String> {
             format!("{}- [{mark}] {text}", "  ".repeat(d))
         })
         .collect()
-}
-
-fn add_checkbox_lines(
-    vault: &Vault,
-    date: NaiveDate,
-    items: &[(usize, bool, String)],
-    rollover: bool,
-    heading: Option<&str>,
-) -> Result<(), VaultError> {
-    let config = vault.daily_notes_config()?;
-    // Resolve first so archived notes are edited in place instead of
-    // spawning a live duplicate when the live path is missing.
-    let path = resolved_note_path(vault, &config, date)?;
-    if rollover {
-        ensure_note(vault, &config, &path, date, heading)?;
-    } else {
-        create_note_if_missing(vault, &config, &path, date)?;
-    }
-    let content = fs::read_to_string(&path)
-        .map_err(|e| VaultError::Io(format!("failed to read {}: {e}", path.display())))?;
-    let lines = format_checkbox_lines(items);
-    let style = infer_todo_style(vault, &config, date, &content);
-    let next = insert_todo_lines(&content, &lines, style, heading);
-    if rollover {
-        write_atomic_with_undo(vault, date, &path, &content, &next)
-    } else {
-        write_atomic(vault.root(), &path, &next)
-    }
 }
 
 fn expect_line_text(
@@ -760,6 +631,34 @@ fn expect_line_text(
     }
 }
 
+fn check_line(line: usize) -> Result<(), VaultError> {
+    if line == 0 {
+        return Err(VaultError::Io("line must be >= 1".into()));
+    }
+    Ok(())
+}
+
+/// Load `date`'s existing note for a mutation of `line`.
+fn load_for_line(
+    vault: &Vault,
+    date: NaiveDate,
+    line: usize,
+    expect_text: Option<&str>,
+) -> Result<(DailyNotesConfig, PathBuf, String), VaultError> {
+    check_line(line)?;
+    let config = vault.daily_notes_config()?;
+    let path = vault.resolved_note_path(&config, date)?;
+    if !path.exists() {
+        return Err(VaultError::Io(format!(
+            "daily note does not exist: {}",
+            path.display()
+        )));
+    }
+    let content = read_note(&path)?;
+    expect_line_text(&content, line, expect_text)?;
+    Ok((config, path, content))
+}
+
 /// Toggle the checkbox on the given 1-based line.
 pub fn toggle_todo(
     vault: &Vault,
@@ -767,21 +666,14 @@ pub fn toggle_todo(
     line: usize,
     expect_text: Option<&str>,
 ) -> Result<Snapshot, VaultError> {
-    if line == 0 {
-        return Err(VaultError::Io("line must be >= 1".into()));
-    }
-    let config = vault.daily_notes_config()?;
-    let path = resolved_note_path(vault, &config, date)?;
-    if !path.exists() {
-        return Err(VaultError::Io(format!(
-            "daily note does not exist: {}",
-            path.display()
-        )));
-    }
-    let content = fs::read_to_string(&path)
-        .map_err(|e| VaultError::Io(format!("failed to read {}: {e}", path.display())))?;
-    expect_line_text(&content, line, expect_text)?;
-    let next = toggle_line(&content, line)?;
+    let (_, path, content) = load_for_line(vault, date, line, expect_text)?;
+    let caps = checkbox_at(&content, line, true)?;
+    let mark = if caps[3].eq(" ") { "x" } else { " " };
+    let new_line = format!(
+        "{}{} [{}]{}{}",
+        &caps[1], &caps[2], mark, &caps[4], &caps[5]
+    );
+    let next = rewrite_line(&content, line, &new_line);
     write_atomic_with_undo(vault, date, &path, &content, &next)?;
     read_snapshot(vault, date)
 }
@@ -793,37 +685,10 @@ pub fn edit_todo(
     expect_text: Option<&str>,
     new_text: &str,
 ) -> Result<Snapshot, VaultError> {
-    if line == 0 {
-        return Err(VaultError::Io("line must be >= 1".into()));
-    }
-    let new_text = new_text.trim();
-    if new_text.is_empty() {
-        return Err(VaultError::Io("todo text is empty".into()));
-    }
-    if new_text.contains('\n') || new_text.contains('\r') {
-        return Err(VaultError::Io("todo text must be a single line".into()));
-    }
-    let config = vault.daily_notes_config()?;
-    let path = resolved_note_path(vault, &config, date)?;
-    if !path.exists() {
-        return Err(VaultError::Io(format!(
-            "daily note does not exist: {}",
-            path.display()
-        )));
-    }
-    let content = fs::read_to_string(&path)
-        .map_err(|e| VaultError::Io(format!("failed to read {}: {e}", path.display())))?;
-    expect_line_text(&content, line, expect_text)?;
-    let re = checkbox_re();
-    let lines: Vec<String> = content.lines().map(|s| s.to_string()).collect();
-    let idx = line - 1;
-    if idx >= lines.len() {
-        return Err(VaultError::Io(format!("line {line} is past end of file")));
-    }
-    reject_fenced_line(&content, line)?;
-    let caps = re
-        .captures(&lines[idx])
-        .ok_or_else(|| VaultError::Io(format!("line {line} is not a checkbox todo")))?;
+    check_line(line)?;
+    let new_text = todo_text(new_text)?;
+    let (_, path, content) = load_for_line(vault, date, line, expect_text)?;
+    let caps = checkbox_at(&content, line, false)?;
     let new_line = format!(
         "{}{} [{}]{}{}",
         &caps[1], &caps[2], &caps[3], &caps[4], new_text
@@ -833,6 +698,30 @@ pub fn edit_todo(
     read_snapshot(vault, date)
 }
 
+/// The todo at `line`, followed by its nested children when asked.
+fn todo_subtree(
+    content: &str,
+    line: usize,
+    with_children: bool,
+) -> Result<Vec<TodoItem>, VaultError> {
+    let mut todos = parse_todos(content)
+        .into_iter()
+        .skip_while(|t| t.line != line);
+    let target = todos
+        .next()
+        .ok_or_else(|| VaultError::Io(format!("line {line} is not a todo")))?;
+    let parent_depth = target.depth;
+    let mut subtree = vec![target];
+    if with_children {
+        subtree.extend(todos.take_while(|t| t.depth > parent_depth));
+    }
+    Ok(subtree)
+}
+
+fn line_set(todos: &[TodoItem]) -> std::collections::HashSet<usize> {
+    todos.iter().map(|t| t.line).collect()
+}
+
 pub fn delete_todo(
     vault: &Vault,
     date: NaiveDate,
@@ -840,36 +729,8 @@ pub fn delete_todo(
     expect_text: Option<&str>,
     with_children: bool,
 ) -> Result<Snapshot, VaultError> {
-    if line == 0 {
-        return Err(VaultError::Io("line must be >= 1".into()));
-    }
-    let config = vault.daily_notes_config()?;
-    let path = resolved_note_path(vault, &config, date)?;
-    if !path.exists() {
-        return Err(VaultError::Io(format!(
-            "daily note does not exist: {}",
-            path.display()
-        )));
-    }
-    let content = fs::read_to_string(&path)
-        .map_err(|e| VaultError::Io(format!("failed to read {}: {e}", path.display())))?;
-    expect_line_text(&content, line, expect_text)?;
-    let todos = parse_todos(&content);
-    let target = todos
-        .iter()
-        .find(|t| t.line == line)
-        .ok_or_else(|| VaultError::Io(format!("line {line} is not a todo")))?;
-    let mut drop: std::collections::HashSet<usize> = std::collections::HashSet::new();
-    drop.insert(line);
-    if with_children {
-        let parent_depth = target.depth;
-        for t in todos.iter().skip_while(|t| t.line <= line) {
-            if t.depth <= parent_depth {
-                break;
-            }
-            drop.insert(t.line);
-        }
-    }
+    let (_, path, content) = load_for_line(vault, date, line, expect_text)?;
+    let drop = line_set(&todo_subtree(&content, line, with_children)?);
     let next = without_lines(&content, &drop);
     write_atomic_with_undo(vault, date, &path, &content, &next)?;
     read_snapshot(vault, date)
@@ -908,42 +769,15 @@ pub fn defer_todo_to(
     heading: Option<&str>,
     undo_dest: Option<&Path>,
 ) -> Result<Snapshot, VaultError> {
-    if line == 0 {
-        return Err(VaultError::Io("line must be >= 1".into()));
-    }
+    check_line(line)?;
     let next_date = date
         .checked_add_days(chrono::Days::new(1))
         .ok_or_else(|| VaultError::Io("date overflow".into()))?;
-    let config = vault.daily_notes_config()?;
-    let path = resolved_note_path(vault, &config, date)?;
-    if !path.exists() {
-        return Err(VaultError::Io(format!(
-            "daily note does not exist: {}",
-            path.display()
-        )));
-    }
-    let content = fs::read_to_string(&path)
-        .map_err(|e| VaultError::Io(format!("failed to read {}: {e}", path.display())))?;
-    expect_line_text(&content, line, expect_text)?;
-    let todos = parse_todos(&content);
-    let target = todos
-        .iter()
-        .find(|t| t.line == line)
-        .ok_or_else(|| VaultError::Io(format!("line {line} is not a todo")))?;
-    let mut drop: std::collections::HashSet<usize> = std::collections::HashSet::new();
-    drop.insert(line);
-    if with_children {
-        let parent_depth = target.depth;
-        for t in todos.iter().skip_while(|t| t.line <= line) {
-            if t.depth <= parent_depth {
-                break;
-            }
-            drop.insert(t.line);
-        }
-    }
-    let mut moving: Vec<(usize, bool, String)> = todos
+    let (config, path, content) = load_for_line(vault, date, line, expect_text)?;
+    let subtree = todo_subtree(&content, line, with_children)?;
+    let drop = line_set(&subtree);
+    let mut moving: Vec<(usize, bool, String)> = subtree
         .into_iter()
-        .filter(|t| drop.contains(&t.line))
         .map(|t| (t.depth, t.checked, t.text))
         .collect();
     let base_depth = moving[0].0;
@@ -951,19 +785,16 @@ pub fn defer_todo_to(
         item.0 = item.0.saturating_sub(base_depth);
     }
 
-    let dest_path = resolved_note_path(vault, &config, next_date)?;
+    let dest_path = vault.resolved_note_path(&config, next_date)?;
     if dest_path == path {
         return Err(VaultError::Io("cannot defer onto the same note".into()));
     }
     let dest_existed = dest_path.exists();
-    let dest_before: Option<String> =
-        if dest_existed {
-            Some(fs::read_to_string(&dest_path).map_err(|e| {
-                VaultError::Io(format!("failed to read {}: {e}", dest_path.display()))
-            })?)
-        } else {
-            None
-        };
+    let dest_before: Option<String> = if dest_existed {
+        Some(read_note(&dest_path)?)
+    } else {
+        None
+    };
 
     // Record both `before` states before mutating anything, so one undo
     // restores both notes. The destination write below is plain atomic
@@ -988,8 +819,7 @@ pub fn defer_todo_to(
         discard_record();
         return Err(e);
     }
-    let dest_content = fs::read_to_string(&dest_path)
-        .map_err(|e| VaultError::Io(format!("failed to read {}: {e}", dest_path.display())))?;
+    let dest_content = read_note(&dest_path)?;
     let dest_next = insert_todo_lines(
         &dest_content,
         &format_checkbox_lines(&moving),
@@ -1028,33 +858,12 @@ pub fn set_indent(
     expect_text: Option<&str>,
     delta: i32,
 ) -> Result<Snapshot, VaultError> {
-    if line == 0 {
-        return Err(VaultError::Io("line must be >= 1".into()));
-    }
+    check_line(line)?;
     if delta == 0 {
         return read_snapshot(vault, date);
     }
-    let config = vault.daily_notes_config()?;
-    let path = resolved_note_path(vault, &config, date)?;
-    if !path.exists() {
-        return Err(VaultError::Io(format!(
-            "daily note does not exist: {}",
-            path.display()
-        )));
-    }
-    let content = fs::read_to_string(&path)
-        .map_err(|e| VaultError::Io(format!("failed to read {}: {e}", path.display())))?;
-    expect_line_text(&content, line, expect_text)?;
-    let re = checkbox_re();
-    let lines: Vec<String> = content.lines().map(|s| s.to_string()).collect();
-    let idx = line - 1;
-    if idx >= lines.len() {
-        return Err(VaultError::Io(format!("line {line} is past end of file")));
-    }
-    reject_fenced_line(&content, line)?;
-    let caps = re
-        .captures(&lines[idx])
-        .ok_or_else(|| VaultError::Io(format!("line {line} is not a checkbox todo")))?;
+    let (_, path, content) = load_for_line(vault, date, line, expect_text)?;
+    let caps = checkbox_at(&content, line, false)?;
     let mut level = indent_level(&caps[1]) as i32;
     level = (level + delta).max(0);
     let indent = "  ".repeat(level as usize);
@@ -1067,16 +876,10 @@ pub fn set_indent(
     read_snapshot(vault, date)
 }
 
-pub fn week_summary(
-    vault: &Vault,
-    anchor: NaiveDate,
-) -> Result<crate::status::WeekSummary, VaultError> {
-    week_summary_filtered(vault, anchor, None)
-}
-
-/// Like [`week_summary`], but when `heading` is set each day counts only the
-/// todos under a matching markdown heading — the same filter the day view
-/// uses, so the week strip cannot report work the panel says does not exist.
+/// Mon–Sun counts for the week containing `anchor`. When `heading` is set each
+/// day counts only the todos under a matching markdown heading — the same
+/// filter the day view uses, so the week strip cannot report work the panel
+/// says does not exist.
 pub fn week_summary_filtered(
     vault: &Vault,
     anchor: NaiveDate,
@@ -1122,15 +925,6 @@ fn write_atomic_with_undo(
     write_atomic(vault.root(), path, after)
 }
 
-/// Public wrapper used by the undo module to restore content.
-pub fn write_atomic_public(
-    vault_root: &Path,
-    path: &Path,
-    content: &str,
-) -> Result<(), VaultError> {
-    write_atomic(vault_root, path, content)
-}
-
 fn infer_todo_style(
     vault: &Vault,
     config: &DailyNotesConfig,
@@ -1140,31 +934,16 @@ fn infer_todo_style(
     let mut style = DEFAULT_TODO_STYLE;
     let mut compact_known = false;
     let mut heading_gap_known = false;
-    if apply_style_from_content(
-        current,
-        &mut style,
-        &mut compact_known,
-        &mut heading_gap_known,
-    ) && compact_known
-        && heading_gap_known
-    {
-        return style;
-    }
-    for offset in 1..=TODO_STYLE_LOOKBACK_DAYS {
-        let Some(prev) = date.checked_sub_days(chrono::Days::new(offset)) else {
-            break;
-        };
-        let Some(body) = note_body(vault, config, prev) else {
-            continue;
-        };
+    let earlier = (1..=TODO_STYLE_LOOKBACK_DAYS)
+        .map_while(|offset| date.checked_sub_days(chrono::Days::new(offset)))
+        .filter_map(|prev| note_body(vault, config, prev));
+    for body in std::iter::once(current.to_string()).chain(earlier) {
         if apply_style_from_content(
             &body,
             &mut style,
             &mut compact_known,
             &mut heading_gap_known,
-        ) && compact_known
-            && heading_gap_known
-        {
+        ) {
             break;
         }
     }
@@ -1172,7 +951,7 @@ fn infer_todo_style(
 }
 
 fn note_body(vault: &Vault, config: &DailyNotesConfig, date: NaiveDate) -> Option<String> {
-    let path = resolved_note_path(vault, config, date).ok()?;
+    let path = vault.resolved_note_path(config, date).ok()?;
     if !path.exists() {
         return None;
     }
@@ -1231,15 +1010,14 @@ fn first_todo_region(
     from: usize,
     to: usize,
 ) -> Option<(usize, usize)> {
-    let re = checkbox_re();
-    let start = (from..to).find(|&i| !fenced[i] && re.is_match(lines[i]))?;
+    let start = (from..to).find(|&i| !fenced[i] && CHECKBOX_RE.is_match(lines[i]))?;
     let mut last = start;
     let mut i = start + 1;
     while i < to {
         if fenced[i] {
             break;
         }
-        if re.is_match(lines[i]) {
+        if CHECKBOX_RE.is_match(lines[i]) {
             last = i;
             i += 1;
             continue;
@@ -1256,30 +1034,14 @@ fn first_todo_region(
 /// `true` when at least one adjacent todo pair has no blank line between them.
 /// `None` when the range has fewer than two checkboxes.
 fn compact_between(lines: &[&str], fenced: &[bool], start: usize, end: usize) -> Option<bool> {
-    let re = checkbox_re();
-    let mut prev: Option<usize> = None;
-    let mut dense = false;
-    let mut spaced = false;
-    let mut count = 0usize;
-    for i in start..end {
-        if fenced[i] || !re.is_match(lines[i]) {
-            continue;
-        }
-        count += 1;
-        if let Some(p) = prev {
-            let gap = (p + 1..i).any(|j| lines[j].trim().is_empty());
-            if gap {
-                spaced = true;
-            } else {
-                dense = true;
-            }
-        }
-        prev = Some(i);
-    }
-    if count < 2 {
-        return None;
-    }
-    Some(dense || !spaced)
+    let todos: Vec<usize> = (start..end)
+        .filter(|&i| !fenced[i] && CHECKBOX_RE.is_match(lines[i]))
+        .collect();
+    (todos.len() >= 2).then(|| {
+        todos
+            .windows(2)
+            .any(|w| !(w[0] + 1..w[1]).any(|j| lines[j].trim().is_empty()))
+    })
 }
 
 fn insert_items(out: &mut Vec<String>, at: usize, items: &[String], compact: bool) -> usize {
@@ -1311,8 +1073,6 @@ fn insert_todo_lines(
     style: TodoStyle,
     heading: Option<&str>,
 ) -> String {
-    let default_heading = tasks_heading_re();
-    let any_heading = any_heading_re();
     let lines: Vec<&str> = content.lines().collect();
     let fenced = fence_mask(&lines);
     let mut out: Vec<String> = lines.iter().map(|s| (*s).to_string()).collect();
@@ -1320,21 +1080,13 @@ fn insert_todo_lines(
     // A configured heading wins when it names an existing section. A blank
     // or missing heading falls through to the default placement below, so
     // existing notes keep their behavior.
-    if let Some(want) = heading.map(str::trim).filter(|s| !s.is_empty())
-        && let Some((sec_start, sec_end)) = custom_section_bounds(&lines, want, any_heading)
+    let custom = heading
+        .map(|h| h.trim().to_lowercase())
+        .filter(|h| !h.is_empty())
+        .and_then(|want| find_section(&lines, &fenced, |l| heading_is(l, &want)));
+    if let Some((sec_start, sec_end)) =
+        custom.or_else(|| find_section(&lines, &fenced, |l| TASKS_HEADING_RE.is_match(l)))
     {
-        let compact = first_todo_region(&lines, &fenced, sec_start, sec_end)
-            .and_then(|(start, end)| compact_between(&lines, &fenced, start, end))
-            .unwrap_or(style.compact);
-        let (at, needs_boundary_blank) = tasks_section_insert_at(&lines, sec_start, sec_end);
-        let after = insert_items(&mut out, at, items, compact);
-        if needs_boundary_blank {
-            ensure_blank_before_following(&mut out, after);
-        }
-        return finish_body(out);
-    }
-
-    if let Some((sec_start, sec_end)) = tasks_section_bounds(&lines, default_heading, any_heading) {
         let compact = first_todo_region(&lines, &fenced, sec_start, sec_end)
             .and_then(|(start, end)| compact_between(&lines, &fenced, start, end))
             .unwrap_or(style.compact);
@@ -1376,69 +1128,40 @@ fn insert_todo_lines(
     finish_body(out)
 }
 
-fn tasks_section_bounds(
-    lines: &[&str],
-    heading: &Regex,
-    any_heading: &Regex,
-) -> Option<(usize, usize)> {
-    let mut fences = FenceScanner::default();
-    for (idx, line) in lines.iter().enumerate() {
-        if fences.is_fenced(line) {
-            continue;
-        }
-        if !heading.is_match(line) {
-            continue;
-        }
-        return section_range_from(lines, idx, any_heading);
-    }
-    None
+/// Whether `line` is a heading whose trimmed title equals `want_l`,
+/// case-insensitively, at any `#` level.
+fn heading_is(line: &str, want_l: &str) -> bool {
+    ANY_HEADING_RE
+        .captures(line)
+        .is_some_and(|caps| caps[2].trim().to_lowercase() == want_l)
 }
 
-/// Bounds of the section under a custom heading title: exact trimmed-title
-/// match, case-insensitive, any `#` level, first match wins — the same
-/// semantics as the `todoHeading` display filter. A heading-like line inside
-/// a fenced code block never starts or ends the section.
-fn custom_section_bounds(
+/// Bounds of the first section whose heading satisfies `matches`. A
+/// heading-like line inside a fenced code block never starts or ends the
+/// section.
+fn find_section(
     lines: &[&str],
-    want: &str,
-    any_heading: &Regex,
+    fenced: &[bool],
+    matches: impl Fn(&str) -> bool,
 ) -> Option<(usize, usize)> {
-    let want_l = want.trim().to_lowercase();
-    if want_l.is_empty() {
-        return None;
-    }
-    let mut fences = FenceScanner::default();
-    for (idx, line) in lines.iter().enumerate() {
-        if fences.is_fenced(line) {
-            continue;
-        }
-        let Some(caps) = any_heading.captures(line) else {
-            continue;
-        };
-        if caps[2].trim().to_lowercase() == want_l {
-            return section_range_from(lines, idx, any_heading);
-        }
-    }
-    None
+    let idx = (0..lines.len()).find(|&i| !fenced[i] && matches(lines[i]))?;
+    section_range_from(lines, fenced, idx)
 }
 
 /// Section content range starting after the heading at `idx`: until the next
 /// same-or-higher heading, ignoring heading-like lines inside fenced code
 /// blocks.
-fn section_range_from(lines: &[&str], idx: usize, any_heading: &Regex) -> Option<(usize, usize)> {
-    let level = any_heading.captures(lines[idx])?[1].len();
+fn section_range_from(lines: &[&str], fenced: &[bool], idx: usize) -> Option<(usize, usize)> {
+    let level = ANY_HEADING_RE.captures(lines[idx])?[1].len();
     let section_start = idx + 1;
-    let mut section_end = section_start;
-    let mut fences = FenceScanner::default();
-    while section_end < lines.len() {
-        if !fences.is_fenced(lines[section_end])
-            && let Some(next) = any_heading.captures(lines[section_end])
-            && next[1].len() <= level
-        {
-            break;
-        }
-        section_end += 1;
-    }
+    let section_end = (section_start..lines.len())
+        .find(|&i| {
+            !fenced[i]
+                && ANY_HEADING_RE
+                    .captures(lines[i])
+                    .is_some_and(|next| next[1].len() <= level)
+        })
+        .unwrap_or(lines.len());
     Some((section_start, section_end))
 }
 
@@ -1463,10 +1186,7 @@ fn tasks_section_insert_at(
 }
 
 /// Re-join a body's lines, preserving the file's trailing-newline byte: a body
-/// that ended with a blank line keeps it. Every mutation used to inline this
-/// with one of two slightly different guards, so `toggle`/`edit`/`indent`/
-/// `add --under-line` silently dropped that final blank line while
-/// `delete`/`defer` kept it.
+/// that ended with a blank line keeps it.
 fn join_body(content: &str, lines: &[String]) -> String {
     let mut next = lines.join("\n");
     if content.ends_with('\n') && !next.is_empty() {
@@ -1501,42 +1221,30 @@ fn finish_body(out: Vec<String>) -> String {
     body
 }
 
-/// Reject a 1-based line that is a fence marker or sits inside a fenced code
-/// block. The read path already ignores those lines, so a checkbox there is a
-/// code sample the user does not consider a todo — a line-addressed mutation
-/// (`toggle`/`edit`/`indent` without `--expect-text`) must not rewrite it.
-fn reject_fenced_line(content: &str, line: usize) -> Result<(), VaultError> {
+/// Capture the checkbox on a 1-based line. Lines inside a fenced code block
+/// are rejected: the read path ignores them, so a mutation must not rewrite
+/// them either.
+fn checkbox_at(
+    content: &str,
+    line: usize,
+    report_len: bool,
+) -> Result<regex::Captures<'_>, VaultError> {
     let lines: Vec<&str> = content.lines().collect();
-    if fence_mask(&lines).get(line - 1).copied().unwrap_or(false) {
+    let Some(current) = lines.get(line - 1) else {
+        return Err(VaultError::Io(if report_len {
+            format!("line {line} is past end of file ({} lines)", lines.len())
+        } else {
+            format!("line {line} is past end of file")
+        }));
+    };
+    if fence_mask(&lines)[line - 1] {
         return Err(VaultError::Io(format!(
             "line {line} is inside a fenced code block"
         )));
     }
-    Ok(())
-}
-
-fn toggle_line(content: &str, line: usize) -> Result<String, VaultError> {
-    let re = checkbox_re();
-    let lines: Vec<String> = content.lines().map(|s| s.to_string()).collect();
-    let idx = line - 1;
-    if idx >= lines.len() {
-        return Err(VaultError::Io(format!(
-            "line {line} is past end of file ({} lines)",
-            lines.len()
-        )));
-    }
-    reject_fenced_line(content, line)?;
-    let current = lines[idx].clone();
-    let caps = re
-        .captures(&current)
-        .ok_or_else(|| VaultError::Io(format!("line {line} is not a checkbox todo")))?;
-    let checked = !caps[3].eq(" ");
-    let mark = if checked { " " } else { "x" };
-    let new_line = format!(
-        "{}{} [{}]{}{}",
-        &caps[1], &caps[2], mark, &caps[4], &caps[5]
-    );
-    Ok(rewrite_line(content, line, &new_line))
+    CHECKBOX_RE
+        .captures(current)
+        .ok_or_else(|| VaultError::Io(format!("line {line} is not a checkbox todo")))
 }
 
 /// Create `dir` and any missing parents after verifying its existing
@@ -1638,7 +1346,6 @@ fn temp_path_for(target: &Path) -> PathBuf {
 /// Must match an existing note (so a 0600 vault file is never briefly
 /// recreated world-readable under umask 022) and default to owner-only for
 /// new notes. Applied at `open` time — before any content is written.
-#[cfg(unix)]
 fn atomic_temp_mode(target: &Path) -> u32 {
     use std::os::unix::fs::PermissionsExt;
     fs::metadata(target)
@@ -1646,7 +1353,11 @@ fn atomic_temp_mode(target: &Path) -> u32 {
         .unwrap_or(0o600)
 }
 
-fn write_atomic(vault_root: &Path, path: &Path, content: &str) -> Result<(), VaultError> {
+pub(crate) fn write_atomic(
+    vault_root: &Path,
+    path: &Path,
+    content: &str,
+) -> Result<(), VaultError> {
     let target = resolve_note_target(vault_root, path)?;
     let tmp = temp_path_for(&target);
     let write_result = (|| {
@@ -1657,20 +1368,11 @@ fn write_atomic(vault_root: &Path, path: &Path, content: &str) -> Result<(), Vau
         //
         // On Unix, set the create mode before writing so vault content is
         // never briefly readable under a looser umask default (#7777).
-        #[cfg(unix)]
-        let mut file = {
-            use std::os::unix::fs::OpenOptionsExt;
-            fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(atomic_temp_mode(&target))
-                .open(&tmp)
-                .map_err(|e| VaultError::Io(format!("failed to create {}: {e}", tmp.display())))?
-        };
-        #[cfg(not(unix))]
+        use std::os::unix::fs::OpenOptionsExt;
         let mut file = fs::OpenOptions::new()
             .write(true)
             .create_new(true)
+            .mode(atomic_temp_mode(&target))
             .open(&tmp)
             .map_err(|e| VaultError::Io(format!("failed to create {}: {e}", tmp.display())))?;
         file.write_all(content.as_bytes())
@@ -1686,7 +1388,6 @@ fn write_atomic(vault_root: &Path, path: &Path, content: &str) -> Result<(), Vau
     }
     // Re-apply the existing note's permissions after create (umask can clear
     // bits from OpenOptions::mode). New notes keep the owner-only create mode.
-    #[cfg(unix)]
     if let Ok(meta) = fs::metadata(&target) {
         let _ = fs::set_permissions(&tmp, meta.permissions());
     }
@@ -1700,46 +1401,36 @@ fn write_atomic(vault_root: &Path, path: &Path, content: &str) -> Result<(), Vau
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::DailyNotesConfig;
-    use std::fs;
-    use std::sync::atomic::{AtomicU64, Ordering};
+    use crate::test_util::{TestVault, day};
+    use std::os::unix::fs::{PermissionsExt, symlink};
 
-    static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
+    const TODAY: &str = "Daily/2026-08-20.md";
+    const YESTERDAY: &str = "Daily/2026-08-19.md";
+    const TOMORROW: &str = "Daily/2026-08-21.md";
 
-    fn unique_temp(prefix: &str) -> std::path::PathBuf {
-        let n = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        std::env::temp_dir().join(format!(
-            "obsidian-daily-qs-{prefix}-{}-{}-{}",
-            std::process::id(),
-            n,
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ))
+    fn vault_with(content: &str) -> (TestVault, NaiveDate) {
+        let vault = TestVault::daily("Daily");
+        vault.write(TODAY, content);
+        (vault, day(20))
     }
 
-    fn vault_with(content: &str) -> (Vault, NaiveDate, std::path::PathBuf) {
-        let root = unique_temp("todos");
-        let _ = fs::remove_dir_all(&root);
-        fs::create_dir_all(root.join(".obsidian")).unwrap();
-        fs::write(
-            root.join(".obsidian/daily-notes.json"),
-            r#"{"folder":"Daily","format":"YYYY-MM-DD"}"#,
-        )
-        .unwrap();
-        let date = NaiveDate::from_ymd_opt(2026, 8, 20).unwrap();
-        let note = root.join("Daily").join("2026-08-20.md");
-        fs::create_dir_all(note.parent().unwrap()).unwrap();
-        fs::write(&note, content).unwrap();
-        (
-            Vault {
-                root,
-                archive: None,
-            },
-            date,
-            note,
-        )
+    fn templated_vault() -> TestVault {
+        let vault = TestVault::new();
+        vault.settings(r#"{"folder":"Daily","format":"YYYY-MM-DD","template":"Templates/Daily"}"#);
+        vault.write(
+            "Templates/Daily.md",
+            "# {{date:YYYY-MM-DD}}\n\n## Tasks\n\n",
+        );
+        vault
+    }
+
+    /// Vault with an archive pattern configured and an archived note for
+    /// `date` under `dailies/_archive/YYYY`, with no live note.
+    fn archived_vault(date: NaiveDate, content: &str) -> (TestVault, PathBuf) {
+        let vault = TestVault::daily("dailies").with_archive("dailies/_archive/YYYY");
+        let rel = date.format("dailies/_archive/%Y/%Y-%m-%d.md").to_string();
+        let archived = vault.write(&rel, content);
+        (vault, archived)
     }
 
     #[test]
@@ -1788,228 +1479,179 @@ mod tests {
     }
 
     #[test]
-    fn adds_under_todos_heading() {
-        let (vault, date, note) = vault_with("# Day\n\n## Todos\n\n- [ ] existing\n\n## Notes\n");
-        add_todo(&vault, date, "new one", None).unwrap();
-        let body = fs::read_to_string(&note).unwrap();
-        assert_eq!(
-            body,
-            "# Day\n\n## Todos\n\n- [ ] existing\n- [ ] new one\n\n## Notes\n"
-        );
-        let _ = fs::remove_dir_all(vault.root());
-    }
-
-    #[test]
-    fn adds_under_tasks_heading() {
-        let (vault, date, note) = vault_with("# Day\n\n## Tasks\n\n- [ ] existing\n\n## Notes\n");
-        add_todo(&vault, date, "new one", None).unwrap();
-        let body = fs::read_to_string(&note).unwrap();
-        assert_eq!(
-            body,
-            "# Day\n\n## Tasks\n\n- [ ] existing\n- [ ] new one\n\n## Notes\n"
-        );
-        let _ = fs::remove_dir_all(vault.root());
-    }
-
-    #[test]
-    fn appends_after_nested_content_in_todo_section() {
-        let (vault, date, note) = vault_with(
-            "# Day\n\n## Todos\n\n- [ ] first\n\n### Later\n\n- [ ] second\n\n## Notes\n",
-        );
-        add_todo(&vault, date, "last", None).unwrap();
-        let body = fs::read_to_string(&note).unwrap();
-        assert_eq!(
-            body,
-            "# Day\n\n## Todos\n\n- [ ] first\n\n### Later\n\n- [ ] second\n- [ ] last\n\n## Notes\n"
-        );
-        let _ = fs::remove_dir_all(vault.root());
-    }
-
-    #[test]
-    fn ignores_heading_like_lines_inside_fenced_code_block() {
-        let (vault, date, note) =
-            vault_with("# Day\n\n## Todos\n\n- [ ] first\n\n```\n## fake\n```\n\n## Notes\n");
-        add_todo(&vault, date, "last", None).unwrap();
-        let body = fs::read_to_string(&note).unwrap();
-        assert_eq!(
-            body,
-            "# Day\n\n## Todos\n\n- [ ] first\n\n```\n## fake\n```\n- [ ] last\n\n## Notes\n"
-        );
-        let _ = fs::remove_dir_all(vault.root());
-    }
-
-    #[test]
-    fn fenced_section_ignores_shorter_and_mismatched_closers() {
-        let (vault, date, note) = vault_with(
-            "# Day\n\n## Todos\n\n- [ ] first\n\n````md\n```\n## fake\n~~~~\n```` still fenced\n## also fake\n`````   \n- [ ] second\n\n## Notes\n",
-        );
-        add_todo(&vault, date, "last", None).unwrap();
-        let body = fs::read_to_string(&note).unwrap();
-        assert_eq!(
-            body,
-            "# Day\n\n## Todos\n\n- [ ] first\n\n````md\n```\n## fake\n~~~~\n```` still fenced\n## also fake\n`````   \n- [ ] second\n- [ ] last\n\n## Notes\n"
-        );
-        let _ = fs::remove_dir_all(vault.root());
-    }
-
-    #[test]
-    fn ignores_tasks_heading_inside_fenced_code_block() {
-        let (vault, date, note) = vault_with(
-            "# Day\n\n````md\n## Tasks\n```\n~~~~\n````\n\n## Tasks\n\n- [ ] existing\n\n## Notes\n",
-        );
-        add_todo(&vault, date, "new one", None).unwrap();
-        let body = fs::read_to_string(&note).unwrap();
-        assert_eq!(
-            body,
-            "# Day\n\n````md\n## Tasks\n```\n~~~~\n````\n\n## Tasks\n\n- [ ] existing\n- [ ] new one\n\n## Notes\n"
-        );
-        let _ = fs::remove_dir_all(vault.root());
-    }
-
-    #[test]
-    fn preserves_blank_line_boundary_in_empty_section() {
-        let (vault, date, note) = vault_with("# Day\n\n## Todos\n\n## Notes\n");
-        add_todo(&vault, date, "new one", None).unwrap();
-        let body = fs::read_to_string(&note).unwrap();
-        assert_eq!(body, "# Day\n\n## Todos\n\n- [ ] new one\n\n## Notes\n");
-        let _ = fs::remove_dir_all(vault.root());
-    }
-
-    #[test]
-    fn adds_under_custom_heading() {
-        // The reported #32 template: todos live under `## Inbox` near the
-        // top, with later sections below. The new item must land in Inbox,
-        // not after `## Notes`.
-        let (vault, date, note) = vault_with(
-            "# Day\n\n## Focus\n\ntext\n\n## Inbox\n\n- [ ] existing\n\n## Notes\n\nbody\n",
-        );
-        add_todo(&vault, date, "new one", Some("Inbox")).unwrap();
-        let body = fs::read_to_string(&note).unwrap();
-        assert_eq!(
-            body,
-            "# Day\n\n## Focus\n\ntext\n\n## Inbox\n\n- [ ] existing\n- [ ] new one\n\n## Notes\n\nbody\n"
-        );
-        let _ = fs::remove_dir_all(vault.root());
-    }
-
-    #[test]
-    fn custom_heading_wins_over_tasks_section() {
-        let (vault, date, note) = vault_with(
-            "# Day\n\n## Inbox\n\n- [ ] in-inbox\n\n## Tasks\n\n- [ ] in-tasks\n\n## Notes\n",
-        );
-        add_todo(&vault, date, "new one", Some("Inbox")).unwrap();
-        let body = fs::read_to_string(&note).unwrap();
-        assert_eq!(
-            body,
-            "# Day\n\n## Inbox\n\n- [ ] in-inbox\n- [ ] new one\n\n## Tasks\n\n- [ ] in-tasks\n\n## Notes\n"
-        );
-        let _ = fs::remove_dir_all(vault.root());
-    }
-
-    #[test]
-    fn custom_heading_matches_case_insensitively() {
-        let (vault, date, note) = vault_with("# Day\n\n## inbox\n\n- [ ] existing\n\n## Notes\n");
-        add_todo(&vault, date, "new one", Some("  Inbox  ")).unwrap();
-        let body = fs::read_to_string(&note).unwrap();
-        assert_eq!(
-            body,
-            "# Day\n\n## inbox\n\n- [ ] existing\n- [ ] new one\n\n## Notes\n"
-        );
-        let _ = fs::remove_dir_all(vault.root());
-    }
-
-    #[test]
-    fn custom_heading_matches_indented_atx_heading_with_closing_hashes() {
-        let (vault, date, note) =
-            vault_with("# Day\n\n   ## Inbox ##\n\n- [ ] existing\n\n  ## Notes ##\n\nbody\n");
-        add_todo(&vault, date, "new one", Some("Inbox")).unwrap();
-        let body = fs::read_to_string(&note).unwrap();
-        assert_eq!(
-            body,
-            "# Day\n\n   ## Inbox ##\n\n- [ ] existing\n- [ ] new one\n\n  ## Notes ##\n\nbody\n"
-        );
-        let _ = fs::remove_dir_all(vault.root());
-    }
-
-    #[test]
-    fn custom_heading_uses_first_match() {
-        let (vault, date, note) = vault_with(
-            "# Day\n\n## Inbox\n\n- [ ] first\n\n## Notes\n\n## Inbox\n\n- [ ] second\n",
-        );
-        add_todo(&vault, date, "new one", Some("Inbox")).unwrap();
-        let body = fs::read_to_string(&note).unwrap();
-        assert_eq!(
-            body,
-            "# Day\n\n## Inbox\n\n- [ ] first\n- [ ] new one\n\n## Notes\n\n## Inbox\n\n- [ ] second\n"
-        );
-        let _ = fs::remove_dir_all(vault.root());
-    }
-
-    #[test]
-    fn missing_custom_heading_falls_back_to_tasks() {
-        let (vault, date, note) = vault_with("# Day\n\n## Tasks\n\n- [ ] existing\n\n## Notes\n");
-        add_todo(&vault, date, "new one", Some("Inbox")).unwrap();
-        let body = fs::read_to_string(&note).unwrap();
-        assert_eq!(
-            body,
-            "# Day\n\n## Tasks\n\n- [ ] existing\n- [ ] new one\n\n## Notes\n"
-        );
-        let _ = fs::remove_dir_all(vault.root());
-    }
-
-    #[test]
-    fn missing_custom_heading_falls_back_to_first_list() {
-        let (vault, date, note) = vault_with("# Day\n\n- [ ] existing\n- [ ] also\n\n## Notes\n");
-        add_todo(&vault, date, "new one", Some("Inbox")).unwrap();
-        let body = fs::read_to_string(&note).unwrap();
-        assert_eq!(
-            body,
-            "# Day\n\n- [ ] existing\n- [ ] also\n- [ ] new one\n\n## Notes\n"
-        );
-        let _ = fs::remove_dir_all(vault.root());
-    }
-
-    #[test]
-    fn custom_heading_ignores_fenced_code_block() {
-        // A `## Inbox` line inside a fence must not become the insert
-        // target, and a peer-looking heading inside the custom section's
-        // fence must not end the section early.
-        let (vault, date, note) = vault_with(
-            "# Day\n\n```\n## Inbox\n```\n\n## Inbox\n\n- [ ] first\n\n```\n## Notes\n```\n- [ ] second\n\n## Notes\n",
-        );
-        add_todo(&vault, date, "last", Some("Inbox")).unwrap();
-        let body = fs::read_to_string(&note).unwrap();
-        assert_eq!(
-            body,
-            "# Day\n\n```\n## Inbox\n```\n\n## Inbox\n\n- [ ] first\n\n```\n## Notes\n```\n- [ ] second\n- [ ] last\n\n## Notes\n"
-        );
-        let _ = fs::remove_dir_all(vault.root());
-    }
-
-    #[test]
-    fn blank_custom_heading_uses_default_placement() {
-        let (vault, date, note) = vault_with("# Day\n\n## Todos\n\n- [ ] existing\n\n## Notes\n");
-        add_todo(&vault, date, "new one", Some("   ")).unwrap();
-        let body = fs::read_to_string(&note).unwrap();
-        assert_eq!(
-            body,
-            "# Day\n\n## Todos\n\n- [ ] existing\n- [ ] new one\n\n## Notes\n"
-        );
-        let _ = fs::remove_dir_all(vault.root());
+    fn add_placement() {
+        let cases = [
+            (
+                "adds_under_todos_heading",
+                "# Day\n\n## Todos\n\n- [ ] existing\n\n## Notes\n",
+                None,
+                "new one",
+                "# Day\n\n## Todos\n\n- [ ] existing\n- [ ] new one\n\n## Notes\n",
+            ),
+            (
+                "adds_under_tasks_heading",
+                "# Day\n\n## Tasks\n\n- [ ] existing\n\n## Notes\n",
+                None,
+                "new one",
+                "# Day\n\n## Tasks\n\n- [ ] existing\n- [ ] new one\n\n## Notes\n",
+            ),
+            (
+                "appends_after_nested_content_in_todo_section",
+                "# Day\n\n## Todos\n\n- [ ] first\n\n### Later\n\n- [ ] second\n\n## Notes\n",
+                None,
+                "last",
+                "# Day\n\n## Todos\n\n- [ ] first\n\n### Later\n\n- [ ] second\n- [ ] last\n\n## Notes\n",
+            ),
+            (
+                "ignores_heading_like_lines_inside_fenced_code_block",
+                "# Day\n\n## Todos\n\n- [ ] first\n\n```\n## fake\n```\n\n## Notes\n",
+                None,
+                "last",
+                "# Day\n\n## Todos\n\n- [ ] first\n\n```\n## fake\n```\n- [ ] last\n\n## Notes\n",
+            ),
+            (
+                "fenced_section_ignores_shorter_and_mismatched_closers",
+                "# Day\n\n## Todos\n\n- [ ] first\n\n````md\n```\n## fake\n~~~~\n```` still fenced\n## also fake\n`````   \n- [ ] second\n\n## Notes\n",
+                None,
+                "last",
+                "# Day\n\n## Todos\n\n- [ ] first\n\n````md\n```\n## fake\n~~~~\n```` still fenced\n## also fake\n`````   \n- [ ] second\n- [ ] last\n\n## Notes\n",
+            ),
+            (
+                "ignores_tasks_heading_inside_fenced_code_block",
+                "# Day\n\n````md\n## Tasks\n```\n~~~~\n````\n\n## Tasks\n\n- [ ] existing\n\n## Notes\n",
+                None,
+                "new one",
+                "# Day\n\n````md\n## Tasks\n```\n~~~~\n````\n\n## Tasks\n\n- [ ] existing\n- [ ] new one\n\n## Notes\n",
+            ),
+            (
+                "preserves_blank_line_boundary_in_empty_section",
+                "# Day\n\n## Todos\n\n## Notes\n",
+                None,
+                "new one",
+                "# Day\n\n## Todos\n\n- [ ] new one\n\n## Notes\n",
+            ),
+            // The new item must land in Inbox, not after `## Notes`.
+            (
+                "adds_under_custom_heading",
+                "# Day\n\n## Focus\n\ntext\n\n## Inbox\n\n- [ ] existing\n\n## Notes\n\nbody\n",
+                Some("Inbox"),
+                "new one",
+                "# Day\n\n## Focus\n\ntext\n\n## Inbox\n\n- [ ] existing\n- [ ] new one\n\n## Notes\n\nbody\n",
+            ),
+            (
+                "custom_heading_wins_over_tasks_section",
+                "# Day\n\n## Inbox\n\n- [ ] in-inbox\n\n## Tasks\n\n- [ ] in-tasks\n\n## Notes\n",
+                Some("Inbox"),
+                "new one",
+                "# Day\n\n## Inbox\n\n- [ ] in-inbox\n- [ ] new one\n\n## Tasks\n\n- [ ] in-tasks\n\n## Notes\n",
+            ),
+            (
+                "custom_heading_matches_case_insensitively",
+                "# Day\n\n## inbox\n\n- [ ] existing\n\n## Notes\n",
+                Some("  Inbox  "),
+                "new one",
+                "# Day\n\n## inbox\n\n- [ ] existing\n- [ ] new one\n\n## Notes\n",
+            ),
+            (
+                "custom_heading_matches_indented_atx_heading_with_closing_hashes",
+                "# Day\n\n   ## Inbox ##\n\n- [ ] existing\n\n  ## Notes ##\n\nbody\n",
+                Some("Inbox"),
+                "new one",
+                "# Day\n\n   ## Inbox ##\n\n- [ ] existing\n- [ ] new one\n\n  ## Notes ##\n\nbody\n",
+            ),
+            (
+                "custom_heading_uses_first_match",
+                "# Day\n\n## Inbox\n\n- [ ] first\n\n## Notes\n\n## Inbox\n\n- [ ] second\n",
+                Some("Inbox"),
+                "new one",
+                "# Day\n\n## Inbox\n\n- [ ] first\n- [ ] new one\n\n## Notes\n\n## Inbox\n\n- [ ] second\n",
+            ),
+            (
+                "missing_custom_heading_falls_back_to_tasks",
+                "# Day\n\n## Tasks\n\n- [ ] existing\n\n## Notes\n",
+                Some("Inbox"),
+                "new one",
+                "# Day\n\n## Tasks\n\n- [ ] existing\n- [ ] new one\n\n## Notes\n",
+            ),
+            (
+                "missing_custom_heading_falls_back_to_first_list",
+                "# Day\n\n- [ ] existing\n- [ ] also\n\n## Notes\n",
+                Some("Inbox"),
+                "new one",
+                "# Day\n\n- [ ] existing\n- [ ] also\n- [ ] new one\n\n## Notes\n",
+            ),
+            // A `## Inbox` line inside a fence must not become the insert
+            // target, and a peer-looking heading inside the custom section's
+            // fence must not end the section early.
+            (
+                "custom_heading_ignores_fenced_code_block",
+                "# Day\n\n```\n## Inbox\n```\n\n## Inbox\n\n- [ ] first\n\n```\n## Notes\n```\n- [ ] second\n\n## Notes\n",
+                Some("Inbox"),
+                "last",
+                "# Day\n\n```\n## Inbox\n```\n\n## Inbox\n\n- [ ] first\n\n```\n## Notes\n```\n- [ ] second\n- [ ] last\n\n## Notes\n",
+            ),
+            (
+                "blank_custom_heading_uses_default_placement",
+                "# Day\n\n## Todos\n\n- [ ] existing\n\n## Notes\n",
+                Some("   "),
+                "new one",
+                "# Day\n\n## Todos\n\n- [ ] existing\n- [ ] new one\n\n## Notes\n",
+            ),
+            (
+                "appends_when_no_tasks_heading",
+                "# Day\n\nhello\n",
+                None,
+                "solo",
+                "# Day\n\n- [ ] solo\n\nhello\n",
+            ),
+            (
+                "appends_to_first_todo_list_not_end_of_note",
+                "# Day\n\n- [ ] existing\n- [ ] also\n\n## Notes\n\nbody\n\n- [ ] stray\n",
+                None,
+                "new one",
+                "# Day\n\n- [ ] existing\n- [ ] also\n- [ ] new one\n\n## Notes\n\nbody\n\n- [ ] stray\n",
+            ),
+            (
+                "keeps_compact_todo_spacing",
+                "# Day\n\n- [ ] existing\n\n## Notes\n",
+                None,
+                "new one",
+                "# Day\n\n- [ ] existing\n- [ ] new one\n\n## Notes\n",
+            ),
+            (
+                "inserts_after_frontmatter_and_title",
+                "---\ntags: daily\n---\n\n# Day\n\n## Notes\n\nbody\n",
+                None,
+                "solo",
+                "---\ntags: daily\n---\n\n# Day\n\n- [ ] solo\n\n## Notes\n\nbody\n",
+            ),
+            // `## Day` as first content line is a date heading.
+            (
+                "inserts_below_h2_date_heading",
+                "## Day\n",
+                None,
+                "solo",
+                "## Day\n\n- [ ] solo\n",
+            ),
+        ];
+        for (name, before, heading, text, after) in cases {
+            let (vault, date) = vault_with(before);
+            add_todo_under(&vault, date, text, None, heading).unwrap();
+            assert_eq!(vault.read(TODAY), after, "{name}");
+        }
     }
 
     #[test]
     fn add_under_line_ignores_custom_heading() {
         // An explicit parent wins over the configured section.
-        let (vault, date, note) =
+        let (vault, date) =
             vault_with("# Day\n\n## Inbox\n\n- [ ] inbox-item\n\n## Notes\n\n- [ ] parent\n");
         add_todo_under(&vault, date, "child", Some(9), Some("Inbox")).unwrap();
-        let body = fs::read_to_string(&note).unwrap();
+        let body = vault.read(TODAY);
         assert_eq!(
             body,
             "# Day\n\n## Inbox\n\n- [ ] inbox-item\n\n## Notes\n\n- [ ] parent\n  - [ ] child\n"
         );
-        let _ = fs::remove_dir_all(vault.root());
     }
 
     #[test]
@@ -2017,7 +1659,7 @@ mod tests {
         // The read path ignores checkboxes inside a fence; a line-addressed
         // mutation without `--expect-text` must not rewrite one either.
         let body = "# Day\n\n```\n- [ ] sample\n```\n\n- [ ] real\n";
-        let (vault, today, note) = vault_with(body);
+        let (vault, today) = vault_with(body);
         for (label, result) in [
             ("toggle", toggle_todo(&vault, today, 4, None).map(|_| ())),
             (
@@ -2031,13 +1673,8 @@ mod tests {
                 err.to_string().contains("fenced"),
                 "{label}: unclear error {err}"
             );
-            assert_eq!(
-                fs::read_to_string(&note).unwrap(),
-                body,
-                "{label} rewrote the note"
-            );
+            assert_eq!(vault.read(TODAY), body, "{label} rewrote the note");
         }
-        let _ = fs::remove_dir_all(vault.root());
     }
 
     #[test]
@@ -2045,23 +1682,19 @@ mod tests {
         // Two candidates share the text and the nesting. The target can account
         // for one, so one line goes — and it must be the child, not the parent,
         // or the survivor is left orphaned at the top level.
-        let (vault, today, _) = vault_with("- [ ] water\n");
-        let ynote = vault.root().join("Daily").join("2026-08-19.md");
-        fs::write(&ynote, "- [ ] water\n  - [ ] water\n").unwrap();
+        let (vault, today) = vault_with("- [ ] water\n");
+        vault.write(YESTERDAY, "- [ ] water\n  - [ ] water\n");
         carry_over(&vault, today, None).unwrap();
-        let ybody = fs::read_to_string(&ynote).unwrap();
+        let ybody = vault.read(YESTERDAY);
         assert_eq!(
             ybody, "- [ ] water\n",
             "the parent must survive with its child removed: {ybody:?}"
         );
-        let _ = fs::remove_dir_all(vault.root());
     }
 
     #[test]
     fn mutations_keep_the_trailing_blank_line() {
-        // The two variants of the trailing-newline guard meant some commands
-        // silently dropped a note's final blank line. Every mutation must leave
-        // the tail byte-identical.
+        // Every mutation must leave the tail byte-identical.
         let body = "# Day\n\n- [ ] a\n\n";
         let check = |label: &str, after: String| {
             assert!(
@@ -2070,30 +1703,26 @@ mod tests {
             );
         };
 
-        let (vault, today, note) = vault_with(body);
+        let (vault, today) = vault_with(body);
         toggle_todo(&vault, today, 3, None).unwrap();
-        check("toggle", fs::read_to_string(&note).unwrap());
-        let _ = fs::remove_dir_all(vault.root());
+        check("toggle", vault.read(TODAY));
 
-        let (vault, today, note) = vault_with(body);
+        let (vault, today) = vault_with(body);
         edit_todo(&vault, today, 3, None, "b").unwrap();
-        check("edit", fs::read_to_string(&note).unwrap());
-        let _ = fs::remove_dir_all(vault.root());
+        check("edit", vault.read(TODAY));
 
-        let (vault, today, note) = vault_with(body);
+        let (vault, today) = vault_with(body);
         set_indent(&vault, today, 3, None, 1).unwrap();
-        check("indent", fs::read_to_string(&note).unwrap());
-        let _ = fs::remove_dir_all(vault.root());
+        check("indent", vault.read(TODAY));
 
-        let (vault, today, note) = vault_with(body);
+        let (vault, today) = vault_with(body);
         add_todo_under(&vault, today, "child", Some(3), None).unwrap();
-        check("add --under-line", fs::read_to_string(&note).unwrap());
-        let _ = fs::remove_dir_all(vault.root());
+        check("add --under-line", vault.read(TODAY));
     }
 
     #[test]
     fn fenced_checkboxes_are_not_listed_or_counted() {
-        let (vault, today, _) =
+        let (vault, today) =
             vault_with("# Day\n\n```md\n- [ ] sample\n- [x] done-sample\n```\n\n- [ ] real\n");
         let snap = read_snapshot(&vault, today).unwrap();
         assert_eq!(
@@ -2108,7 +1737,6 @@ mod tests {
         );
         let texts: Vec<String> = snap.todos.unwrap().into_iter().map(|t| t.text).collect();
         assert_eq!(texts, vec!["real".to_string()]);
-        let _ = fs::remove_dir_all(vault.root());
     }
 
     #[test]
@@ -2123,16 +1751,15 @@ mod tests {
 
     #[test]
     fn add_without_a_heading_inserts_outside_a_fence() {
-        let (vault, today, note) = vault_with("# Day\n\n```\n- [ ] sample\n```\n");
+        let (vault, today) = vault_with("# Day\n\n```\n- [ ] sample\n```\n");
         add_todo_under(&vault, today, "new", None, None).unwrap();
-        let body = fs::read_to_string(&note).unwrap();
+        let body = vault.read(TODAY);
         let new_pos = body.find("- [ ] new").expect("todo was not written");
         let fence_pos = body.find("```").expect("fence disappeared");
         assert!(
             new_pos < fence_pos,
             "the new todo was written inside/after the fence: {body:?}"
         );
-        let _ = fs::remove_dir_all(vault.root());
     }
 
     #[test]
@@ -2140,33 +1767,28 @@ mod tests {
         // Two identical open todos in the source, one same-text todo already in
         // the target. The target can account for one, so exactly one source
         // line may go — the other is not a stranded move and must survive.
-        let (vault, today, _) = vault_with("- [ ] water\n");
-        let ynote = vault.root().join("Daily").join("2026-08-19.md");
-        fs::write(&ynote, "- [ ] water\n- [ ] water\n").unwrap();
+        let (vault, today) = vault_with("- [ ] water\n");
+        vault.write(YESTERDAY, "- [ ] water\n- [ ] water\n");
         carry_over(&vault, today, None).unwrap();
-        let ybody = fs::read_to_string(&ynote).unwrap();
+        let ybody = vault.read(YESTERDAY);
         assert_eq!(
             ybody.matches("water").count(),
             1,
             "only one source line may be removed: {ybody:?}"
         );
-        let target = fs::read_to_string(vault.root().join("Daily/2026-08-20.md")).unwrap();
+        let target = vault.read(TODAY);
         assert_eq!(
             target.matches("water").count(),
             1,
             "the target must not gain a duplicate: {target:?}"
         );
-        let _ = fs::remove_dir_all(vault.root());
     }
 
     #[test]
     fn out_of_range_line_numbers_are_rejected_without_touching_the_note() {
-        // `rewrite_line` indexes `line - 1` directly, so its safety rests on
-        // every caller validating first. That contract needs a test: a future
-        // call site that forgets it would turn a clean `Err` into a panic in an
-        // always-on backend.
+        // `rewrite_line` indexes `line - 1` directly, so callers must validate first.
         let body = "# Day\n\n- [ ] a\n";
-        let (vault, today, note) = vault_with(body);
+        let (vault, today) = vault_with(body);
         for line in [0usize, 99] {
             assert!(
                 toggle_todo(&vault, today, line, None).is_err(),
@@ -2188,13 +1810,8 @@ mod tests {
                 defer_todo(&vault, today, line, None, false, None).is_err(),
                 "defer {line}"
             );
-            assert_eq!(
-                fs::read_to_string(&note).unwrap(),
-                body,
-                "line {line} changed the note"
-            );
+            assert_eq!(vault.read(TODAY), body, "line {line} changed the note");
         }
-        let _ = fs::remove_dir_all(vault.root());
     }
 
     #[test]
@@ -2203,7 +1820,7 @@ mod tests {
         // read filter must see the same section, or the todo that was just
         // added is invisible (and repeated adds pile up).
         for heading in ["  ## Tasks", "# Tasks #", "## Tasks"] {
-            let (vault, today, _) = vault_with(&format!(
+            let (vault, today) = vault_with(&format!(
                 "# Day\n\n{heading}\n\n- [ ] existing\n\n# Later\n\n- [ ] outside\n"
             ));
             add_todo_under(&vault, today, "added", None, Some("Tasks")).unwrap();
@@ -2222,261 +1839,120 @@ mod tests {
                 !texts.contains(&"outside"),
                 "the section for {heading:?} leaked past the next heading: {texts:?}"
             );
-            let _ = fs::remove_dir_all(vault.root());
         }
     }
 
     #[test]
     fn carry_over_respects_custom_heading() {
-        let (vault, today, _) =
+        let (vault, today) =
             vault_with("# Day\n\n## Inbox\n\n- [ ] today-only\n\n## Notes\n\nbody\n");
-        let ynote = vault.root().join("Daily").join("2026-08-19.md");
-        fs::write(&ynote, "- [ ] leftover\n- [x] finished\n").unwrap();
+        vault.write(YESTERDAY, "- [ ] leftover\n- [x] finished\n");
         carry_over(&vault, today, Some("Inbox")).unwrap();
-        let body = fs::read_to_string(vault.root().join("Daily/2026-08-20.md")).unwrap();
+        let body = vault.read(TODAY);
         assert_eq!(
             body,
             "# Day\n\n## Inbox\n\n- [ ] today-only\n- [ ] leftover\n\n## Notes\n\nbody\n"
         );
-        assert_eq!(fs::read_to_string(&ynote).unwrap(), "- [x] finished\n");
-        let _ = fs::remove_dir_all(vault.root());
+        assert_eq!(vault.read(YESTERDAY), "- [x] finished\n");
     }
 
     #[test]
     fn defer_respects_custom_heading() {
-        let (vault, date, note) = vault_with("- [ ] keep\n- [ ] later\n");
-        fs::write(
-            vault.root().join("Daily/2026-08-21.md"),
+        let (vault, date) = vault_with("- [ ] keep\n- [ ] later\n");
+        vault.write(
+            TOMORROW,
             "# Next\n\n## Inbox\n\n- [ ] existing\n\n## Notes\n",
-        )
-        .unwrap();
+        );
         defer_todo(&vault, date, 2, Some("later"), false, Some("Inbox")).unwrap();
-        assert_eq!(fs::read_to_string(&note).unwrap(), "- [ ] keep\n");
-        let body = fs::read_to_string(vault.root().join("Daily/2026-08-21.md")).unwrap();
+        assert_eq!(vault.read(TODAY), "- [ ] keep\n");
+        let body = vault.read(TOMORROW);
         assert_eq!(
             body,
             "# Next\n\n## Inbox\n\n- [ ] existing\n- [ ] later\n\n## Notes\n"
         );
-        let _ = fs::remove_dir_all(vault.root());
-    }
-
-    #[test]
-    fn appends_when_no_tasks_heading() {
-        let (vault, date, note) = vault_with("# Day\n\nhello\n");
-        add_todo(&vault, date, "solo", None).unwrap();
-        let body = fs::read_to_string(&note).unwrap();
-        assert_eq!(body, "# Day\n\n- [ ] solo\n\nhello\n");
-        let _ = fs::remove_dir_all(vault.root());
-    }
-
-    #[test]
-    fn appends_to_first_todo_list_not_end_of_note() {
-        let (vault, date, note) =
-            vault_with("# Day\n\n- [ ] existing\n- [ ] also\n\n## Notes\n\nbody\n\n- [ ] stray\n");
-        add_todo(&vault, date, "new one", None).unwrap();
-        let body = fs::read_to_string(&note).unwrap();
-        assert_eq!(
-            body,
-            "# Day\n\n- [ ] existing\n- [ ] also\n- [ ] new one\n\n## Notes\n\nbody\n\n- [ ] stray\n"
-        );
-        let _ = fs::remove_dir_all(vault.root());
-    }
-
-    #[test]
-    fn keeps_compact_todo_spacing() {
-        let (vault, date, note) = vault_with("# Day\n\n- [ ] existing\n\n## Notes\n");
-        add_todo(&vault, date, "new one", None).unwrap();
-        let body = fs::read_to_string(&note).unwrap();
-        assert_eq!(body, "# Day\n\n- [ ] existing\n- [ ] new one\n\n## Notes\n");
-        let _ = fs::remove_dir_all(vault.root());
     }
 
     #[test]
     fn infers_compact_spacing_from_recent_notes() {
-        let (vault, date, note) = vault_with("# Day\n\n## Notes\n");
-        let prev = vault.root().join("Daily").join("2026-08-19.md");
-        fs::write(&prev, "# Prev\n\n- [ ] one\n- [ ] two\n\n## Notes\n").unwrap();
-        add_todo(&vault, date, "new one", None).unwrap();
-        let body = fs::read_to_string(&note).unwrap();
+        let (vault, date) = vault_with("# Day\n\n## Notes\n");
+        vault.write(YESTERDAY, "# Prev\n\n- [ ] one\n- [ ] two\n\n## Notes\n");
+        add_todo_under(&vault, date, "new one", None, None).unwrap();
+        let body = vault.read(TODAY);
         assert_eq!(body, "# Day\n\n- [ ] new one\n\n## Notes\n");
-        let _ = fs::remove_dir_all(vault.root());
     }
 
     #[test]
     fn infers_spaced_todos_from_recent_notes() {
-        let (vault, date, note) = vault_with("# Day\n");
-        let prev = vault.root().join("Daily").join("2026-08-19.md");
-        fs::write(&prev, "# Prev\n\n- [ ] one\n\n- [ ] two\n").unwrap();
-        add_todo(&vault, date, "new one", None).unwrap();
-        let body = fs::read_to_string(&note).unwrap();
+        let (vault, date) = vault_with("# Day\n");
+        vault.write(YESTERDAY, "# Prev\n\n- [ ] one\n\n- [ ] two\n");
+        add_todo_under(&vault, date, "new one", None, None).unwrap();
+        let body = vault.read(TODAY);
         assert_eq!(body, "# Day\n\n- [ ] new one\n");
-        add_todo(&vault, date, "second", None).unwrap();
-        let body = fs::read_to_string(&note).unwrap();
+        add_todo_under(&vault, date, "second", None, None).unwrap();
+        let body = vault.read(TODAY);
         assert_eq!(body, "# Day\n\n- [ ] new one\n\n- [ ] second\n");
-        let _ = fs::remove_dir_all(vault.root());
-    }
-
-    #[test]
-    fn inserts_after_frontmatter_and_title() {
-        let (vault, date, note) =
-            vault_with("---\ntags: daily\n---\n\n# Day\n\n## Notes\n\nbody\n");
-        add_todo(&vault, date, "solo", None).unwrap();
-        let body = fs::read_to_string(&note).unwrap();
-        assert_eq!(
-            body,
-            "---\ntags: daily\n---\n\n# Day\n\n- [ ] solo\n\n## Notes\n\nbody\n"
-        );
-        let _ = fs::remove_dir_all(vault.root());
-    }
-
-    #[test]
-    fn inserts_below_h2_date_heading() {
-        // `## Day` as first content line is a date heading, not a section to
-        // insert above (pullfrog review on #33).
-        let (vault, date, note) = vault_with("## Day\n");
-        add_todo(&vault, date, "solo", None).unwrap();
-        let body = fs::read_to_string(&note).unwrap();
-        assert_eq!(body, "## Day\n\n- [ ] solo\n");
-        let _ = fs::remove_dir_all(vault.root());
     }
 
     #[test]
     fn toggles_checkbox() {
-        let (vault, date, note) = vault_with("- [ ] open\n- [x] done\n");
+        let (vault, date) = vault_with("- [ ] open\n- [x] done\n");
         toggle_todo(&vault, date, 1, None).unwrap();
-        let body = fs::read_to_string(&note).unwrap();
+        let body = vault.read(TODAY);
         assert!(body.starts_with("- [x] open\n"));
         toggle_todo(&vault, date, 2, None).unwrap();
-        let body = fs::read_to_string(&note).unwrap();
+        let body = vault.read(TODAY);
         assert!(body.contains("- [ ] done\n"));
-        let _ = fs::remove_dir_all(vault.root());
     }
 
     #[test]
     fn toggles_when_expected_text_matches() {
-        let (vault, date, note) = vault_with("- [ ] open\n- [x] done\n");
+        let (vault, date) = vault_with("- [ ] open\n- [x] done\n");
         toggle_todo(&vault, date, 1, Some("open")).unwrap();
-        assert!(
-            fs::read_to_string(&note)
-                .unwrap()
-                .starts_with("- [x] open\n")
-        );
-        let _ = fs::remove_dir_all(vault.root());
+        assert!(vault.read(TODAY).starts_with("- [x] open\n"));
     }
 
     #[test]
     fn refuses_toggle_on_stale_line() {
-        let (vault, date, note) = vault_with("- [ ] first\n- [ ] second\n");
+        let (vault, date) = vault_with("- [ ] first\n- [ ] second\n");
         // The snapshot was rendered before a second todo was inserted above;
         // line 1 now holds different text than the caller saw.
         let err = toggle_todo(&vault, date, 1, Some("second")).unwrap_err();
         assert!(err.to_string().contains("stale view"), "err: {err}");
-        assert_eq!(
-            fs::read_to_string(&note).unwrap(),
-            "- [ ] first\n- [ ] second\n"
-        );
+        assert_eq!(vault.read(TODAY), "- [ ] first\n- [ ] second\n");
         // A line that is no longer a todo at all is also refused.
         let err = toggle_todo(&vault, date, 1, Some("gone")).unwrap_err();
         assert!(err.to_string().contains("stale view"), "err: {err}");
-        let _ = fs::remove_dir_all(vault.root());
     }
 
     #[test]
     fn creates_note_from_template_on_add() {
-        let root = unique_temp("create");
-        let _ = fs::remove_dir_all(&root);
-        fs::create_dir_all(root.join(".obsidian")).unwrap();
-        fs::create_dir_all(root.join("Templates")).unwrap();
-        fs::write(
-            root.join(".obsidian/daily-notes.json"),
-            r#"{"folder":"Daily","format":"YYYY-MM-DD","template":"Templates/Daily"}"#,
-        )
-        .unwrap();
-        fs::write(
-            root.join("Templates/Daily.md"),
-            "# {{date:YYYY-MM-DD}}\n\n## Tasks\n\n",
-        )
-        .unwrap();
-        let vault = Vault {
-            root: root.clone(),
-            archive: None,
-        };
-        let date = NaiveDate::from_ymd_opt(2026, 8, 20).unwrap();
-        add_todo(&vault, date, "first", None).unwrap();
-        let note = root.join("Daily/2026-08-20.md");
-        let body = fs::read_to_string(&note).unwrap();
+        let vault = templated_vault();
+        add_todo_under(&vault, day(20), "first", None, None).unwrap();
+        let body = vault.read(TODAY);
         assert!(body.contains("# 2026-08-20"));
         assert!(body.contains("## Tasks"));
         assert!(body.contains("- [ ] first"));
-        let _ = fs::remove_dir_all(root);
     }
 
     #[test]
     fn prepares_missing_note_from_template_before_open() {
-        let root = unique_temp("open-create");
-        let _ = fs::remove_dir_all(&root);
-        fs::create_dir_all(root.join(".obsidian")).unwrap();
-        fs::create_dir_all(root.join("Templates")).unwrap();
-        fs::write(
-            root.join(".obsidian/daily-notes.json"),
-            r#"{"folder":"Daily","format":"YYYY-MM-DD","template":"Templates/Daily"}"#,
-        )
-        .unwrap();
-        fs::write(
-            root.join("Templates/Daily.md"),
-            "# {{date:YYYY-MM-DD}}\n\n## Tasks\n\n",
-        )
-        .unwrap();
-        let vault = Vault {
-            root: root.clone(),
-            archive: None,
-        };
-        let date = NaiveDate::from_ymd_opt(2026, 8, 21).unwrap();
-
-        let snap = prepare_note_for_open(&vault, date).unwrap();
-
+        let vault = templated_vault();
+        let snap = prepare_note_for_open(&vault, day(21)).unwrap();
         assert_eq!(snap.exists, Some(true));
-        assert_eq!(
-            fs::read_to_string(root.join("Daily/2026-08-21.md")).unwrap(),
-            "# 2026-08-21\n\n## Tasks\n\n"
-        );
-        let _ = fs::remove_dir_all(root);
+        assert_eq!(vault.read(TOMORROW), "# 2026-08-21\n\n## Tasks\n\n");
     }
 
     #[test]
     fn preparing_future_note_does_not_carry_over_todos() {
-        let root = unique_temp("open-future");
-        let _ = fs::remove_dir_all(&root);
-        fs::create_dir_all(root.join(".obsidian")).unwrap();
-        fs::create_dir_all(root.join("Daily")).unwrap();
-        fs::write(
-            root.join(".obsidian/daily-notes.json"),
-            r#"{"folder":"Daily","format":"YYYY-MM-DD"}"#,
-        )
-        .unwrap();
-        fs::write(root.join("Daily/2026-08-20.md"), "- [ ] keep here\n").unwrap();
-        let vault = Vault {
-            root: root.clone(),
-            archive: None,
-        };
-        let date = NaiveDate::from_ymd_opt(2026, 8, 21).unwrap();
-
-        prepare_note_for_open(&vault, date).unwrap();
-
-        assert_eq!(
-            fs::read_to_string(root.join("Daily/2026-08-20.md")).unwrap(),
-            "- [ ] keep here\n"
-        );
-        assert_eq!(
-            fs::read_to_string(root.join("Daily/2026-08-21.md")).unwrap(),
-            "# 2026-08-21\n"
-        );
-        let _ = fs::remove_dir_all(root);
+        let (vault, _) = vault_with("- [ ] keep here\n");
+        prepare_note_for_open(&vault, day(21)).unwrap();
+        assert_eq!(vault.read(TODAY), "- [ ] keep here\n");
+        assert_eq!(vault.read(TOMORROW), "# 2026-08-21\n");
     }
 
     #[test]
     fn preparing_archived_note_does_not_create_a_live_copy() {
-        let date = NaiveDate::from_ymd_opt(2026, 8, 20).unwrap();
+        let date = day(20);
         let (vault, archived) = archived_vault(date, "# Archived\n");
 
         let snap = prepare_note_for_open(&vault, date).unwrap();
@@ -2484,18 +1960,15 @@ mod tests {
         assert_eq!(snap.path, Some(archived.display().to_string()));
         assert_eq!(fs::read_to_string(&archived).unwrap(), "# Archived\n");
         assert!(!vault.root().join("dailies/2026-08-20.md").exists());
-        let _ = fs::remove_dir_all(vault.root());
     }
 
     #[test]
     fn carry_over_preserves_nesting() {
-        let (vault, today, _) = vault_with("- [ ] keep\n");
-        let ynote = vault.root().join("Daily").join("2026-08-19.md");
-        fs::write(
-            &ynote,
+        let (vault, today) = vault_with("- [ ] keep\n");
+        vault.write(
+            YESTERDAY,
             "- [ ] parent\n  - [ ] child\n  - [x] done-child\n- [x] finished\n- [ ] solo\n",
-        )
-        .unwrap();
+        );
         let snap = carry_over(&vault, today, None).unwrap();
         let todos = snap.todos.unwrap();
         assert_eq!(todos.len(), 4);
@@ -2507,55 +1980,45 @@ mod tests {
         assert_eq!(todos[2].parent_line, Some(todos[1].line));
         assert_eq!(todos[3].text, "solo");
         assert_eq!(todos[3].depth, 0);
-        let note = vault.root().join("Daily/2026-08-20.md");
-        let body = fs::read_to_string(&note).unwrap();
+        let body = vault.read(TODAY);
         assert!(body.contains("- [ ] parent\n  - [ ] child\n- [ ] solo\n"));
         assert!(!body.contains("done-child"));
         assert!(!body.contains("finished"));
-        let _ = fs::remove_dir_all(vault.root());
     }
 
     #[test]
     fn carry_over_reparents_orphaned_children() {
         // Child of a checked parent: the parent is not carried, so the child
         // is clamped to one level under the previous carried todo.
-        let (vault, today, _) = vault_with("");
-        let ynote = vault.root().join("Daily").join("2026-08-19.md");
-        fs::write(&ynote, "- [x] parent\n    - [ ] deep-child\n").unwrap();
+        let (vault, today) = vault_with("");
+        vault.write(YESTERDAY, "- [x] parent\n    - [ ] deep-child\n");
         let snap = carry_over(&vault, today, None).unwrap();
         let todos = snap.todos.unwrap();
         assert_eq!(todos.len(), 1);
         assert_eq!(todos[0].text, "deep-child");
         assert_eq!(todos[0].depth, 0);
-        let _ = fs::remove_dir_all(vault.root());
     }
 
     #[test]
     fn ensure_note_is_noop_when_present() {
-        let (vault, date, note) = vault_with("keep\n");
-        let config = DailyNotesConfig {
-            folder: "Daily".into(),
-            format: "YYYY-MM-DD".into(),
-            template: None,
-            archive: None,
-        };
+        let (vault, date) = vault_with("keep\n");
+        let note = vault.root.join(TODAY);
+        let config = vault.daily_notes_config().unwrap();
         assert!(!ensure_note(&vault, &config, &note, date, None).unwrap());
-        assert_eq!(fs::read_to_string(&note).unwrap(), "keep\n");
-        let _ = fs::remove_dir_all(vault.root());
+        assert_eq!(vault.read(TODAY), "keep\n");
     }
 
     #[test]
     fn carry_over_moves_open_from_previous_day() {
-        let (vault, today, _) = vault_with("- [ ] today-only\n");
-        let ynote = vault.root().join("Daily").join("2026-08-19.md");
-        fs::write(&ynote, "- [ ] leftover\n- [x] finished\n").unwrap();
+        let (vault, today) = vault_with("- [ ] today-only\n");
+        vault.write(YESTERDAY, "- [ ] leftover\n- [x] finished\n");
         let snap = carry_over(&vault, today, None).unwrap();
         let texts: Vec<_> = snap.todos.unwrap().into_iter().map(|t| t.text).collect();
         assert!(texts.contains(&"leftover".to_string()));
         assert!(texts.contains(&"today-only".to_string()));
         assert!(!texts.iter().any(|t| t == "finished"));
         // Moved, not copied: the previous note keeps only its done todos.
-        assert_eq!(fs::read_to_string(&ynote).unwrap(), "- [x] finished\n");
+        assert_eq!(vault.read(YESTERDAY), "- [x] finished\n");
         // Idempotent: second carry-over does not duplicate.
         let snap2 = carry_over(&vault, today, None).unwrap();
         assert_eq!(
@@ -2567,7 +2030,6 @@ mod tests {
                 .count(),
             1
         );
-        let _ = fs::remove_dir_all(vault.root());
     }
 
     #[test]
@@ -2575,11 +2037,10 @@ mod tests {
         // Simulate a crash between "add to today" and "remove from
         // yesterday": the todo is open in both notes. The next carry-over
         // must still empty the previous note instead of stranding it.
-        let (vault, today, _) = vault_with("- [ ] ghost\n");
-        let ynote = vault.root().join("Daily").join("2026-08-19.md");
-        fs::write(&ynote, "- [ ] ghost\n- [x] done\n").unwrap();
+        let (vault, today) = vault_with("- [ ] ghost\n");
+        vault.write(YESTERDAY, "- [ ] ghost\n- [x] done\n");
         carry_over(&vault, today, None).unwrap();
-        assert_eq!(fs::read_to_string(&ynote).unwrap(), "- [x] done\n");
+        assert_eq!(vault.read(YESTERDAY), "- [x] done\n");
         let texts: Vec<_> = read_snapshot(&vault, today)
             .unwrap()
             .todos
@@ -2588,7 +2049,6 @@ mod tests {
             .map(|t| t.text)
             .collect();
         assert_eq!(texts.iter().filter(|t| *t == "ghost").count(), 1);
-        let _ = fs::remove_dir_all(vault.root());
     }
 
     #[test]
@@ -2596,25 +2056,12 @@ mod tests {
         // First mutation of the day: the target note does not exist yet.
         // Creating it must not re-enter the rollover and append every
         // carried item twice.
-        let root = unique_temp("carry-missing");
-        let _ = fs::remove_dir_all(&root);
-        fs::create_dir_all(root.join(".obsidian")).unwrap();
-        fs::create_dir_all(root.join("Daily")).unwrap();
-        fs::write(
-            root.join(".obsidian/daily-notes.json"),
-            r#"{"folder":"Daily","format":"YYYY-MM-DD"}"#,
-        )
-        .unwrap();
-        fs::write(
-            root.join("Daily/2026-08-19.md"),
+        let vault = TestVault::daily("Daily");
+        vault.write(
+            YESTERDAY,
             "- [ ] drag along\n  - [ ] nested\n- [x] done yesterday\n",
-        )
-        .unwrap();
-        let vault = Vault {
-            root: root.clone(),
-            archive: None,
-        };
-        let date = NaiveDate::from_ymd_opt(2026, 8, 20).unwrap();
+        );
+        let date = day(20);
         let snap = carry_over(&vault, date, None).unwrap();
         let todos = snap.todos.unwrap();
         assert_eq!(todos.len(), 2);
@@ -2622,256 +2069,159 @@ mod tests {
         assert_eq!(todos[0].depth, 0);
         assert_eq!(todos[1].text, "nested");
         assert_eq!(todos[1].depth, 1);
-        let body = fs::read_to_string(vault.root().join("Daily/2026-08-20.md")).unwrap();
+        let body = vault.read(TODAY);
         assert_eq!(body.matches("- [ ] drag along").count(), 1, "body: {body}");
         assert_eq!(body.matches("- [ ] nested").count(), 1, "body: {body}");
-        assert_eq!(
-            fs::read_to_string(vault.root().join("Daily/2026-08-19.md")).unwrap(),
-            "- [x] done yesterday\n"
-        );
-        let _ = fs::remove_dir_all(root);
+        assert_eq!(vault.read(YESTERDAY), "- [x] done yesterday\n");
     }
 
     #[test]
     fn creating_note_rolls_previous_day_over() {
-        let root = unique_temp("rollover");
-        let _ = fs::remove_dir_all(&root);
-        fs::create_dir_all(root.join(".obsidian")).unwrap();
-        fs::create_dir_all(root.join("Daily")).unwrap();
-        fs::write(
-            root.join(".obsidian/daily-notes.json"),
-            r#"{"folder":"Daily","format":"YYYY-MM-DD"}"#,
-        )
-        .unwrap();
-        fs::write(
-            root.join("Daily/2026-08-19.md"),
+        let vault = TestVault::daily("Daily");
+        vault.write(
+            YESTERDAY,
             "- [ ] drag along\n  - [ ] nested\n- [x] done yesterday\n",
-        )
-        .unwrap();
-        let vault = Vault {
-            root: root.clone(),
-            archive: None,
-        };
-        let date = NaiveDate::from_ymd_opt(2026, 8, 20).unwrap();
+        );
+        let date = day(20);
         // First write of the new day creates the note and rolls yesterday's
         // open todos into it.
-        add_todo(&vault, date, "fresh", None).unwrap();
-        let body = fs::read_to_string(vault.root().join("Daily/2026-08-20.md")).unwrap();
+        add_todo_under(&vault, date, "fresh", None, None).unwrap();
+        let body = vault.read(TODAY);
         assert!(body.contains("- [ ] drag along\n  - [ ] nested\n"));
         assert!(body.contains("- [ ] fresh"));
-        assert_eq!(
-            fs::read_to_string(vault.root().join("Daily/2026-08-19.md")).unwrap(),
-            "- [x] done yesterday\n"
-        );
-        let _ = fs::remove_dir_all(root);
+        assert_eq!(vault.read(YESTERDAY), "- [x] done yesterday\n");
     }
 
     #[test]
     fn defer_moves_todo_to_next_day() {
-        let (vault, date, note) = vault_with("- [ ] keep\n- [ ] later\n");
-        defer_todo(&vault, date, 2, Some("later"), false, None).unwrap();
-        assert_eq!(fs::read_to_string(&note).unwrap(), "- [ ] keep\n");
-        let next = vault.root().join("Daily/2026-08-21.md");
-        let body = fs::read_to_string(&next).unwrap();
-        assert!(body.contains("- [ ] later"), "body: {body}");
-        assert!(!body.contains("- [ ] keep"), "body: {body}");
-        let _ = fs::remove_dir_all(vault.root());
+        for with_children in [false, true] {
+            let (vault, date) = vault_with("- [ ] keep\n- [ ] later\n");
+            defer_todo(&vault, date, 2, Some("later"), with_children, None).unwrap();
+            assert_eq!(vault.read(TODAY), "- [ ] keep\n");
+            let body = vault.read(TOMORROW);
+            assert!(body.contains("- [ ] later"), "body: {body}");
+            assert!(!body.contains("- [ ] keep"), "body: {body}");
+        }
     }
 
     #[test]
     fn defer_moves_children_and_preserves_checked() {
-        let (vault, date, note) =
+        let (vault, date) =
             vault_with("- [ ] parent\n  - [x] child\n    - [ ] grand\n- [ ] sibling\n");
         defer_todo(&vault, date, 1, Some("parent"), true, None).unwrap();
-        assert_eq!(fs::read_to_string(&note).unwrap(), "- [ ] sibling\n");
-        let body = fs::read_to_string(vault.root().join("Daily/2026-08-21.md")).unwrap();
+        assert_eq!(vault.read(TODAY), "- [ ] sibling\n");
+        let body = vault.read(TOMORROW);
         assert!(
             body.contains("- [ ] parent\n  - [x] child\n    - [ ] grand\n"),
             "body: {body}"
         );
-        let _ = fs::remove_dir_all(vault.root());
-    }
-
-    #[test]
-    fn defer_creates_next_day_without_rolling_over_the_rest() {
-        let (vault, date, note) = vault_with("- [ ] stay\n- [ ] move me\n");
-        defer_todo(&vault, date, 2, Some("move me"), true, None).unwrap();
-        assert_eq!(fs::read_to_string(&note).unwrap(), "- [ ] stay\n");
-        let next = fs::read_to_string(vault.root().join("Daily/2026-08-21.md")).unwrap();
-        assert!(next.contains("- [ ] move me"), "next: {next}");
-        assert!(!next.contains("- [ ] stay"), "next: {next}");
-        let _ = fs::remove_dir_all(vault.root());
     }
 
     #[test]
     fn defer_rebases_nested_item_to_top_level() {
-        let (vault, date, note) = vault_with("- [ ] parent\n  - [ ] child\n");
+        let (vault, date) = vault_with("- [ ] parent\n  - [ ] child\n");
         defer_todo(&vault, date, 2, Some("child"), true, None).unwrap();
-        assert_eq!(fs::read_to_string(&note).unwrap(), "- [ ] parent\n");
-        let next = fs::read_to_string(vault.root().join("Daily/2026-08-21.md")).unwrap();
+        assert_eq!(vault.read(TODAY), "- [ ] parent\n");
+        let next = vault.read(TOMORROW);
         assert!(next.contains("- [ ] child"), "next: {next}");
         assert!(!next.contains("  - [ ] child"), "next: {next}");
-        let _ = fs::remove_dir_all(vault.root());
     }
 
     #[test]
     fn defer_to_archived_tomorrow_uses_archive_in_place() {
         // Tomorrow exists only in the archive folder: defer must append there
         // instead of creating a live duplicate.
-        let root = unique_temp("defer-archived");
-        let _ = fs::remove_dir_all(&root);
-        fs::create_dir_all(root.join(".obsidian")).unwrap();
-        fs::create_dir_all(root.join("dailies")).unwrap();
-        fs::write(
-            root.join(".obsidian/daily-notes.json"),
-            r#"{"folder":"dailies","format":"YYYY-MM-DD"}"#,
-        )
-        .unwrap();
-        let date = NaiveDate::from_ymd_opt(2026, 8, 20).unwrap();
-        fs::write(root.join("dailies/2026-08-20.md"), "- [ ] move me\n").unwrap();
-        let archived_tomorrow = root.join("dailies/_archive/2026/2026-08-21.md");
-        fs::create_dir_all(archived_tomorrow.parent().unwrap()).unwrap();
-        fs::write(&archived_tomorrow, "# Archived\n").unwrap();
-        let vault = Vault {
-            root: root.clone(),
-            archive: Some("dailies/_archive/YYYY".into()),
-        };
-        defer_todo(&vault, date, 1, Some("move me"), false, None).unwrap();
+        let (vault, _) = archived_vault(day(21), "# Archived\n");
+        vault.write("dailies/2026-08-20.md", "- [ ] move me\n");
+        defer_todo(&vault, day(20), 1, Some("move me"), false, None).unwrap();
         assert!(
-            !root.join("dailies/2026-08-21.md").exists(),
+            !vault.root.join("dailies/2026-08-21.md").exists(),
             "defer must not create a live copy when tomorrow is archived"
         );
-        let body = fs::read_to_string(&archived_tomorrow).unwrap();
+        let body = vault.read("dailies/_archive/2026/2026-08-21.md");
         assert!(body.contains("- [ ] move me"), "archived: {body}");
-        assert_eq!(
-            fs::read_to_string(root.join("dailies/2026-08-20.md")).unwrap(),
-            ""
-        );
-        let _ = fs::remove_dir_all(root);
+        assert_eq!(vault.read("dailies/2026-08-20.md"), "");
     }
 
     #[test]
     fn add_todo_edits_archived_note_in_place() {
-        // Guard for the add_checkbox_lines path fix: with only an archived
+        // With only an archived
         // note present, adding must not spawn a live duplicate.
-        let date = NaiveDate::from_ymd_opt(2026, 8, 20).unwrap();
+        let date = day(20);
         let (vault, archived) = archived_vault(date, "# Archived\n");
-        add_todo(&vault, date, "new one", None).unwrap();
+        add_todo_under(&vault, date, "new one", None, None).unwrap();
         assert!(
             !vault.root().join("dailies/2026-08-20.md").exists(),
             "add must not create a live copy when the note is archived"
         );
         let body = fs::read_to_string(&archived).unwrap();
         assert!(body.contains("- [ ] new one"), "archived: {body}");
-        let _ = fs::remove_dir_all(vault.root());
     }
 
-    #[cfg(unix)]
     #[test]
     fn write_atomic_preserves_note_permissions() {
-        use std::os::unix::fs::PermissionsExt;
-        let (vault, date, note) = vault_with("- [ ] open\n");
+        let (vault, date) = vault_with("- [ ] open\n");
+        let note = vault.root.join(TODAY);
         fs::set_permissions(&note, fs::Permissions::from_mode(0o600)).unwrap();
         toggle_todo(&vault, date, 1, None).unwrap();
         let mode = fs::metadata(&note).unwrap().permissions().mode();
         assert_eq!(mode & 0o777, 0o600);
-        let _ = fs::remove_dir_all(vault.root());
     }
 
-    #[cfg(unix)]
     #[test]
     fn atomic_temp_mode_matches_existing_note_or_owner_only() {
-        use std::os::unix::fs::PermissionsExt;
-        let (vault, _date, note) = vault_with("- [ ] open\n");
+        let (vault, _date) = vault_with("- [ ] open\n");
+        let note = vault.root.join(TODAY);
         fs::set_permissions(&note, fs::Permissions::from_mode(0o600)).unwrap();
         assert_eq!(atomic_temp_mode(&note), 0o600);
         fs::set_permissions(&note, fs::Permissions::from_mode(0o640)).unwrap();
         assert_eq!(atomic_temp_mode(&note), 0o640);
         let missing = vault.root().join("Daily/does-not-exist-yet.md");
         assert_eq!(atomic_temp_mode(&missing), 0o600);
-        let _ = fs::remove_dir_all(vault.root());
     }
 
-    #[cfg(unix)]
     #[test]
     fn write_atomic_creates_new_notes_owner_only() {
-        use std::os::unix::fs::PermissionsExt;
-        let root = unique_temp("new-mode");
-        let _ = fs::remove_dir_all(&root);
-        fs::create_dir_all(root.join(".obsidian")).unwrap();
-        fs::write(
-            root.join(".obsidian/daily-notes.json"),
-            r#"{"folder":"Daily","format":"YYYY-MM-DD"}"#,
-        )
-        .unwrap();
-        let vault = Vault {
-            root: root.clone(),
-            archive: None,
-        };
-        let date = NaiveDate::from_ymd_opt(2026, 8, 20).unwrap();
-        add_todo(&vault, date, "brand new", None).unwrap();
-        let note = root.join("Daily/2026-08-20.md");
-        let mode = fs::metadata(&note).unwrap().permissions().mode();
+        let vault = TestVault::daily("Daily");
+        add_todo_under(&vault, day(20), "brand new", None, None).unwrap();
+        let mode = fs::metadata(vault.root.join(TODAY))
+            .unwrap()
+            .permissions()
+            .mode();
         assert_eq!(mode & 0o777, 0o600);
-        let _ = fs::remove_dir_all(&root);
     }
 
-    #[cfg(unix)]
     #[test]
     fn refuses_write_through_symlinked_note_folder() {
-        use std::os::unix::fs::symlink;
-        let (vault, date, _note) = vault_with("- [ ] open\n");
-        let outside = unique_temp("outside-folder");
-        fs::create_dir_all(&outside).unwrap();
-        let daily = vault.root().join("Daily");
+        let (vault, date) = vault_with("- [ ] open\n");
+        let outside = TestVault::new();
+        let daily = vault.root.join("Daily");
         fs::remove_dir_all(&daily).unwrap();
-        symlink(&outside, &daily).unwrap();
-        let err = add_todo(&vault, date, "nope", None).unwrap_err();
+        symlink(&outside.root, &daily).unwrap();
+        let err = add_todo_under(&vault, date, "nope", None, None).unwrap_err();
         assert!(err.to_string().contains("outside the vault"), "err: {err}");
-        assert_eq!(fs::read_dir(&outside).unwrap().count(), 0);
-        let _ = fs::remove_dir_all(vault.root());
-        let _ = fs::remove_dir_all(outside);
+        assert_eq!(fs::read_dir(&outside.root).unwrap().count(), 0);
     }
 
-    #[cfg(unix)]
     #[test]
     fn refuses_note_creation_through_symlinked_folder_with_nested_format() {
-        use std::os::unix::fs::symlink;
-        let root = unique_temp("nested-symlink");
-        let _ = fs::remove_dir_all(&root);
-        fs::create_dir_all(root.join(".obsidian")).unwrap();
-        fs::write(
-            root.join(".obsidian/daily-notes.json"),
-            r#"{"folder":"Daily","format":"YYYY/MM-DD"}"#,
-        )
-        .unwrap();
-        let outside = unique_temp("outside-nested");
-        fs::create_dir_all(&outside).unwrap();
-        let daily = root.join("Daily");
-        symlink(&outside, &daily).unwrap();
-        let vault = Vault {
-            root: root.clone(),
-            archive: None,
-        };
-        let date = NaiveDate::from_ymd_opt(2026, 8, 20).unwrap();
+        let vault = TestVault::new();
+        vault.settings(r#"{"folder":"Daily","format":"YYYY/MM-DD"}"#);
+        let outside = TestVault::new();
+        symlink(&outside.root, vault.root.join("Daily")).unwrap();
         // Note creation must fail before any directory is created through
         // the symlinked folder outside the vault.
-        let err = add_todo(&vault, date, "nope", None).unwrap_err();
+        let err = add_todo_under(&vault, day(20), "nope", None, None).unwrap_err();
         assert!(err.to_string().contains("outside the vault"), "err: {err}");
-        assert_eq!(fs::read_dir(&outside).unwrap().count(), 0);
-        let _ = fs::remove_dir_all(vault.root());
-        let _ = fs::remove_dir_all(outside);
+        assert_eq!(fs::read_dir(&outside.root).unwrap().count(), 0);
     }
 
-    #[cfg(unix)]
     #[test]
     fn refuses_write_when_note_symlinks_outside() {
-        use std::os::unix::fs::symlink;
-        let (vault, date, note) = vault_with("- [ ] open\n");
-        let outside = unique_temp("outside-note");
-        fs::create_dir_all(&outside).unwrap();
-        let real = outside.join("target.md");
-        fs::write(&real, "- [ ] precious\n").unwrap();
+        let (vault, date) = vault_with("- [ ] open\n");
+        let note = vault.root.join(TODAY);
+        let outside = TestVault::new();
+        let real = outside.write("target.md", "- [ ] precious\n");
         fs::remove_file(&note).unwrap();
         symlink(&real, &note).unwrap();
         let err = toggle_todo(&vault, date, 1, None).unwrap_err();
@@ -2879,19 +2229,13 @@ mod tests {
         // any write is attempted.
         assert!(err.to_string().contains("escapes vault root"), "err: {err}");
         assert_eq!(fs::read_to_string(&real).unwrap(), "- [ ] precious\n");
-        let _ = fs::remove_dir_all(vault.root());
-        let _ = fs::remove_dir_all(outside);
     }
 
-    #[cfg(unix)]
     #[test]
     fn follows_in_vault_symlinked_note() {
-        use std::os::unix::fs::symlink;
-        let (vault, date, note) = vault_with("- [ ] open\n");
-        let archive = vault.root().join("Archive");
-        fs::create_dir_all(&archive).unwrap();
-        let real = archive.join("2026-08-20.md");
-        fs::write(&real, "- [ ] open\n").unwrap();
+        let (vault, date) = vault_with("- [ ] open\n");
+        let note = vault.root.join(TODAY);
+        let real = vault.write("Archive/2026-08-20.md", "- [ ] open\n");
         fs::remove_file(&note).unwrap();
         symlink(&real, &note).unwrap();
         toggle_todo(&vault, date, 1, None).unwrap();
@@ -2903,18 +2247,14 @@ mod tests {
                 .file_type()
                 .is_symlink()
         );
-        let _ = fs::remove_dir_all(vault.root());
     }
 
-    #[cfg(unix)]
     #[test]
     fn precreated_temp_symlink_cannot_redirect() {
-        use std::os::unix::fs::symlink;
-        let (vault, date, note) = vault_with("- [ ] open\n");
-        let outside = unique_temp("outside-tmp");
-        fs::create_dir_all(&outside).unwrap();
-        let victim = outside.join("victim.txt");
-        fs::write(&victim, "untouched\n").unwrap();
+        let (vault, date) = vault_with("- [ ] open\n");
+        let note = vault.root.join(TODAY);
+        let outside = TestVault::new();
+        let victim = outside.write("victim.txt", "untouched\n");
         // The old predictable temp path, pre-created as a symlink to a file
         // outside the vault. The randomized temp name never collides with it.
         let stale = note.with_extension("md.tmp-obsidian-daily-qs");
@@ -2927,39 +2267,12 @@ mod tests {
                 .file_type()
                 .is_symlink()
         );
-        assert!(fs::read_to_string(&note).unwrap().starts_with("- [x] open"));
-        let _ = fs::remove_dir_all(vault.root());
-        let _ = fs::remove_dir_all(outside);
-    }
-
-    /// Vault with an archive pattern configured and an archived note for
-    /// `date` under `dailies/_archive/YYYY`, with no live note.
-    fn archived_vault(date: NaiveDate, content: &str) -> (Vault, std::path::PathBuf) {
-        let root = unique_temp("archived");
-        let _ = fs::remove_dir_all(&root);
-        fs::create_dir_all(root.join(".obsidian")).unwrap();
-        fs::write(
-            root.join(".obsidian/daily-notes.json"),
-            r#"{"folder":"dailies","format":"YYYY-MM-DD"}"#,
-        )
-        .unwrap();
-        let archived = root
-            .join("dailies/_archive")
-            .join(date.format("%Y").to_string())
-            .join(date.format("%Y-%m-%d").to_string())
-            .with_extension("md");
-        fs::create_dir_all(archived.parent().unwrap()).unwrap();
-        fs::write(&archived, content).unwrap();
-        let vault = Vault {
-            root,
-            archive: Some("dailies/_archive/YYYY".into()),
-        };
-        (vault, archived)
+        assert!(vault.read(TODAY).starts_with("- [x] open"));
     }
 
     #[test]
     fn read_snapshot_finds_archived_note() {
-        let date = NaiveDate::from_ymd_opt(2026, 8, 20).unwrap();
+        let date = day(20);
         let (vault, archived) =
             archived_vault(date, "# 2026-08-20\n- [ ] old one\n- [x] old done\n");
         let snap = read_snapshot(&vault, date).unwrap();
@@ -2969,14 +2282,13 @@ mod tests {
         assert_eq!(todos.len(), 2);
         assert_eq!(todos[0].text, "old one");
         assert!(!todos[0].checked);
-        let _ = fs::remove_dir_all(vault.root());
     }
 
     #[test]
     fn week_summary_counts_archived_days() {
-        let date = NaiveDate::from_ymd_opt(2026, 8, 19).unwrap(); // Wednesday
+        let date = day(19); // Wednesday
         let (vault, _) = archived_vault(date, "- [ ] open from archive\n- [x] done from archive\n");
-        let week = week_summary(&vault, date).unwrap();
+        let week = week_summary_filtered(&vault, date, None).unwrap();
         let days = week.days.unwrap();
         let wed = days
             .iter()
@@ -2985,127 +2297,88 @@ mod tests {
         assert!(wed.exists);
         assert_eq!(wed.open_count, 1);
         assert_eq!(wed.done_count, 1);
-        let _ = fs::remove_dir_all(vault.root());
     }
 
     #[test]
     fn toggle_todo_edits_archived_note_in_place() {
-        let date = NaiveDate::from_ymd_opt(2026, 8, 20).unwrap();
+        let date = day(20);
         let (vault, archived) = archived_vault(date, "- [ ] stale task\n");
         let snap = toggle_todo(&vault, date, 1, None).unwrap();
         assert_eq!(snap.exists, Some(true));
         assert_eq!(fs::read_to_string(&archived).unwrap(), "- [x] stale task\n");
         // The live path must not have been created.
         assert!(!vault.root().join("dailies/2026-08-20.md").exists());
-        let _ = fs::remove_dir_all(vault.root());
     }
 
     #[test]
     fn carry_over_reads_open_todos_from_archived_previous_day() {
-        let date = NaiveDate::from_ymd_opt(2026, 8, 20).unwrap();
-        let (vault, _) = archived_vault(
-            date.checked_sub_days(chrono::Days::new(1)).unwrap(),
-            "- [ ] leftover\n- [x] finished\n",
-        );
+        let (vault, prev_path) = archived_vault(day(19), "- [ ] leftover\n- [x] finished\n");
         // Create today's live note so carry-over has a target.
-        let today = vault.root().join("dailies/2026-08-20.md");
-        fs::create_dir_all(today.parent().unwrap()).unwrap();
-        fs::write(&today, "- [ ] already here\n").unwrap();
-        carry_over(&vault, date, None).unwrap();
-        let body = fs::read_to_string(&today).unwrap();
+        vault.write("dailies/2026-08-20.md", "- [ ] already here\n");
+        carry_over(&vault, day(20), None).unwrap();
+        let body = vault.read("dailies/2026-08-20.md");
         assert!(body.contains("leftover"));
         assert!(body.contains("already here"));
         // Archived note keeps only done todos after the move.
-        let prev = date.checked_sub_days(chrono::Days::new(1)).unwrap();
-        let prev_path = vault
-            .root()
-            .join("dailies/_archive")
-            .join(prev.format("%Y").to_string())
-            .join(prev.format("%Y-%m-%d").to_string())
-            .with_extension("md");
         assert_eq!(fs::read_to_string(&prev_path).unwrap(), "- [x] finished\n");
-        let _ = fs::remove_dir_all(vault.root());
     }
 
     #[test]
     fn carry_over_skips_missing_yesterday_to_last_found() {
         // Yesterday missing, day before has open todos: the button count and
         // the move must use the last found note.
-        let (vault, today, _) = vault_with("- [ ] today-only\n");
-        fs::write(
-            vault.root().join("Daily/2026-08-18.md"),
+        let (vault, today) = vault_with("- [ ] today-only\n");
+        vault.write(
+            "Daily/2026-08-18.md",
             "- [ ] from-two-days-ago\n- [x] done\n",
-        )
-        .unwrap();
-        assert!(!vault.root().join("Daily/2026-08-19.md").exists());
+        );
+        assert!(!vault.root().join(YESTERDAY).exists());
         let snap = read_snapshot(&vault, today).unwrap();
         assert_eq!(snap.carry_over_count, Some(1));
         let snap = carry_over(&vault, today, None).unwrap();
         let texts: Vec<_> = snap.todos.unwrap().into_iter().map(|t| t.text).collect();
         assert!(texts.contains(&"from-two-days-ago".to_string()));
-        assert_eq!(
-            fs::read_to_string(vault.root().join("Daily/2026-08-18.md")).unwrap(),
-            "- [x] done\n"
-        );
-        let _ = fs::remove_dir_all(vault.root());
+        assert_eq!(vault.read("Daily/2026-08-18.md"), "- [x] done\n");
     }
 
     #[test]
     fn carry_over_skips_done_yesterday_to_last_found() {
         // Yesterday exists but holds only done todos: look further back.
-        let (vault, today, _) = vault_with("- [ ] today-only\n");
-        fs::write(
-            vault.root().join("Daily/2026-08-19.md"),
-            "- [x] finished yesterday\n",
-        )
-        .unwrap();
-        fs::write(
-            vault.root().join("Daily/2026-08-18.md"),
-            "- [ ] older leftover\n",
-        )
-        .unwrap();
+        let (vault, today) = vault_with("- [ ] today-only\n");
+        vault.write(YESTERDAY, "- [x] finished yesterday\n");
+        vault.write("Daily/2026-08-18.md", "- [ ] older leftover\n");
         let snap = read_snapshot(&vault, today).unwrap();
         assert_eq!(snap.carry_over_count, Some(1));
         carry_over(&vault, today, None).unwrap();
-        assert!(
-            fs::read_to_string(vault.root().join("Daily/2026-08-20.md"))
-                .unwrap()
-                .contains("older leftover")
-        );
+        assert!(vault.read(TODAY).contains("older leftover"));
         // Yesterday untouched, older note keeps only done (none left).
-        assert_eq!(
-            fs::read_to_string(vault.root().join("Daily/2026-08-19.md")).unwrap(),
-            "- [x] finished yesterday\n"
-        );
-        let _ = fs::remove_dir_all(vault.root());
+        assert_eq!(vault.read(YESTERDAY), "- [x] finished yesterday\n");
     }
 
     #[test]
     fn carry_over_prefers_nearest_day_with_open_todos() {
         // Both yesterday and the day before have open todos: carry the
         // nearest first; a second run drains the older backlog.
-        let (vault, today, _) = vault_with("");
-        fs::write(vault.root().join("Daily/2026-08-19.md"), "- [ ] near\n").unwrap();
-        fs::write(vault.root().join("Daily/2026-08-18.md"), "- [ ] far\n").unwrap();
+        let (vault, today) = vault_with("");
+        vault.write(YESTERDAY, "- [ ] near\n");
+        vault.write("Daily/2026-08-18.md", "- [ ] far\n");
         let snap = read_snapshot(&vault, today).unwrap();
         assert_eq!(snap.carry_over_count, Some(1));
         carry_over(&vault, today, None).unwrap();
-        let body = fs::read_to_string(vault.root().join("Daily/2026-08-20.md")).unwrap();
+        let body = vault.read(TODAY);
         assert!(body.contains("- [ ] near"), "body: {body}");
         assert!(!body.contains("- [ ] far"), "body: {body}");
         carry_over(&vault, today, None).unwrap();
-        let body = fs::read_to_string(vault.root().join("Daily/2026-08-20.md")).unwrap();
+        let body = vault.read(TODAY);
         assert!(body.contains("- [ ] far"), "body: {body}");
-        let _ = fs::remove_dir_all(vault.root());
     }
 
     #[test]
     fn carry_over_with_no_previous_open_is_noop() {
-        let (vault, today, _) = vault_with("- [ ] today-only\n");
+        let (vault, today) = vault_with("- [ ] today-only\n");
         let snap = read_snapshot(&vault, today).unwrap();
         assert_eq!(snap.carry_over_count, Some(0));
         let snap = carry_over(&vault, today, None).unwrap();
         assert_eq!(snap.carry_over_count, Some(0));
-        let _ = fs::remove_dir_all(vault.root());
     }
 }
