@@ -388,3 +388,150 @@ function watchExit(s) {
   }
   return out;
 }
+
+/**
+ * Build argv + stdin for one backend launch. Private fields (vault root,
+ * archive pattern, todo text) travel only in the returned JSON payload, never
+ * in argv; `--stdin` is appended here so every launch uses the same channel.
+ */
+function launchSpec(args, fields, settings) {
+  var payload = {};
+  if (fields) {
+    var keys = Object.keys(fields);
+    for (var i = 0; i < keys.length; i++) payload[keys[i]] = fields[keys[i]];
+  }
+  if (settings && settings.vault) payload.vault = settings.vault;
+  if (settings && settings.archiveFolder) payload.archiveFolder = settings.archiveFolder;
+  return {
+    args: (args || []).concat(["--stdin"]),
+    stdin: JSON.stringify(payload)
+  };
+}
+
+/**
+ * Classify a stopped action process. `s` carries `started`, `pending`,
+ * `retried`, `binary`, `bundledFailed` and `fallbackFailed`.
+ *
+ * Returns `{ kind, bundledFailed, fallbackFailed }` where `kind` is "done"
+ * (clear the pending action), "exhausted" (both binaries failed), "abandon"
+ * (retry already spent) or "retry" (latch and relaunch with the other binary).
+ */
+function actionExit(s) {
+  var out = {
+    kind: "done",
+    bundledFailed: s.bundledFailed,
+    fallbackFailed: s.fallbackFailed
+  };
+  if (s.started || !s.pending) return out;
+  if (s.binary === "bundled") out.bundledFailed = true;
+  else if (s.binary === "fallback") out.fallbackFailed = true;
+  if (out.bundledFailed && out.fallbackFailed) {
+    out.kind = "exhausted";
+  } else if (s.retried) {
+    out.kind = "abandon";
+  } else {
+    out.kind = "retry";
+  }
+  return out;
+}
+
+/** Interaction state for the panel, kept free of QML bindings. */
+function panelState(fields) {
+  return Object.assign({
+    selectedIndex: -1,
+    editingLine: -1,
+    editingOriginal: "",
+    pendingAppendCount: 0,
+    todoMenuOpen: false,
+    todoMenuTodo: null
+  }, fields);
+}
+
+/** Apply one panel interaction event and return the next state. */
+function panelReduce(state, event) {
+  var s = state || panelState();
+  var next = Object.assign({}, s);
+  var count = Number(event && event.count);
+  if (!isFinite(count) || count < 0) count = 0;
+  switch (event && event.type) {
+    case "select":
+      next.selectedIndex = Number(event.index);
+      break;
+    case "move":
+      if (count === 0) next.selectedIndex = -1;
+      else if (s.selectedIndex < 0) next.selectedIndex = event.dy > 0 ? 0 : count - 1;
+      else next.selectedIndex = Math.max(0, Math.min(count - 1, s.selectedIndex + event.dy));
+      break;
+    case "shownChanged": {
+      var todos = Array.isArray(event.todos) ? event.todos : [];
+      var n = todos.length;
+      if (n === 0) next.selectedIndex = -1;
+      else if (s.selectedIndex >= n) next.selectedIndex = n - 1;
+      if (s.editingLine >= 0) {
+        var stillThere = false;
+        for (var i = 0; i < n; i++) {
+          if (todos[i].line === s.editingLine) { stillThere = true; break; }
+        }
+        if (!stillThere) {
+          next.editingLine = -1;
+          next.editingOriginal = "";
+        }
+      }
+      break;
+    }
+    case "todosChanged":
+      if (s.pendingAppendCount > 0 && count > 0) {
+        next.pendingAppendCount = s.pendingAppendCount - 1;
+        next.selectedIndex = event.sortOrder === "newest" ? 0 : count - 1;
+      }
+      break;
+    case "appendStarted":
+      next.pendingAppendCount = s.pendingAppendCount + 1;
+      break;
+    case "viewFailed":
+      next.pendingAppendCount = 0;
+      break;
+    case "dateChanged":
+    case "open":
+      next.selectedIndex = -1;
+      next.editingLine = -1;
+      next.editingOriginal = "";
+      next.todoMenuOpen = false;
+      next.todoMenuTodo = null;
+      break;
+    case "close":
+      next.editingLine = -1;
+      next.editingOriginal = "";
+      next.todoMenuOpen = false;
+      next.todoMenuTodo = null;
+      break;
+    case "startEdit":
+      if (event.todo) {
+        next.editingLine = event.todo.line;
+        next.editingOriginal = event.todo.text;
+      }
+      break;
+    case "cancelEdit":
+      next.editingLine = -1;
+      next.editingOriginal = "";
+      break;
+    case "openMenu":
+      if (event.todo) {
+        next.todoMenuTodo = event.todo;
+        next.todoMenuOpen = true;
+      }
+      break;
+    case "closeMenu":
+      next.todoMenuOpen = false;
+      next.todoMenuTodo = null;
+      break;
+  }
+  return next;
+}
+
+/** Edit command to dispatch for the current edit state, or null. */
+function panelEditCommand(state, newText) {
+  var trimmed = String(newText || "").trim();
+  if (!state || trimmed === "" || trimmed === state.editingOriginal) return null;
+  return { line: state.editingLine, expectText: state.editingOriginal, text: trimmed };
+}

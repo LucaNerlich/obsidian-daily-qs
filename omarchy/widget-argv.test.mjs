@@ -1,29 +1,31 @@
 // Guard for the widget's process arguments (#102).
 //
 // QML has no test runtime here or in CI (`qmllint` is not installed and there
-// is no QML job), so this reads `omarchy/BarWidget.qml` as text and pins the
-// invariant the marketplace review blocked on: nothing private — the
-// absolute vault path, the archive pattern, todo text — may reach a spawned
-// process's argv, where any local user can read it from /proc/<pid>/cmdline.
+// is no QML job), so this checks the launch wiring the marketplace review
+// blocked on: nothing private — the absolute vault path, the archive pattern,
+// todo text — may reach a spawned process's argv, where any local user can
+// read it from /proc/<pid>/cmdline.
 //
-// It is a textual guard: it catches a regression in the launch wiring (a
-// reintroduced `--vault`, a launch that forgets `--stdin`), not a typo in the
-// QML. Keep it in step with the file.
+// The payload and argv construction now lives in Model.launchSpec, so the
+// tests exercise the real launch specs instead of matching inline QML.
 //
 // Run: node omarchy/widget-argv.test.mjs
 
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
+import vm from "node:vm";
 
-const src = readFileSync(new URL("./BarWidget.qml", import.meta.url), "utf8");
+const barSrc = readFileSync(new URL("./BarWidget.qml", import.meta.url), "utf8");
+const Model = vm.createContext({ console });
+vm.runInContext(readFileSync(new URL("./Model.js", import.meta.url), "utf8"), Model);
 
 function includes(needle, why) {
-  assert.ok(src.includes(needle), `${why}\n  missing: ${needle}`);
+  assert.ok(barSrc.includes(needle), `${why}\n  missing: ${needle}`);
 }
 
 function excludes(needle, why) {
-  assert.ok(!src.includes(needle), `${why}\n  found: ${needle}`);
+  assert.ok(!barSrc.includes(needle), `${why}\n  found: ${needle}`);
 }
 
 test("the vault path and archive pattern never reach argv", () => {
@@ -36,28 +38,55 @@ test("the vault path and archive pattern never reach argv", () => {
   excludes("withVault", "the argv helper for the vault root must stay gone");
 });
 
-test("the private payload carries the vault and archive settings", () => {
-  includes("payload.vault = root.vaultPath", "the vault root must travel on stdin");
-  includes(
-    "payload.archiveFolder = root.archiveFolder",
-    "the archive pattern must travel on stdin",
+test("launchSpec keeps private fields in stdin and never in argv", () => {
+  const settings = { vault: "/home/u/Private Vault", archiveFolder: "dailies/_archive/YYYY" };
+  const fields = { text: "private todo", expectText: "old private todo" };
+  const action = Model.launchSpec(
+    ["edit", "--date", "2026-10-15", "--line", "3"],
+    fields,
+    settings,
   );
-  includes(
-    "for (var i = 0; i < keys.length; i++)",
-    "todo text fields must be copied into the payload",
+  assert.deepEqual(action.args, ["edit", "--date", "2026-10-15", "--line", "3", "--stdin"]);
+  assert.ok(
+    action.args.every(
+      (arg) =>
+        !arg.includes("Private Vault") &&
+        !arg.includes("private todo") &&
+        !arg.includes("_archive"),
+    ),
+    `private data leaked into argv: ${JSON.stringify(action.args)}`,
   );
+  const payload = JSON.parse(action.stdin);
+  assert.equal(payload.vault, settings.vault);
+  assert.equal(payload.archiveFolder, settings.archiveFolder);
+  assert.equal(payload.text, fields.text);
+  assert.equal(payload.expectText, fields.expectText);
+
+  // Commands without todo fields still carry the vault settings.
+  const week = Model.launchSpec(["week", "--date", "2026-10-15"], null, settings);
+  assert.deepEqual(week.args, ["week", "--date", "2026-10-15", "--stdin"]);
+  const weekPayload = JSON.parse(week.stdin);
+  assert.equal(weekPayload.vault, settings.vault);
+  assert.equal(weekPayload.archiveFolder, settings.archiveFolder);
+  assert.equal(weekPayload.text, undefined);
+
+  // Empty settings stay out of the payload.
+  const plain = Model.launchSpec(["status"], null, { vault: "", archiveFolder: "" });
+  assert.deepEqual(JSON.parse(plain.stdin), {});
 });
 
 test("every backend launch enables stdin, writes the payload and closes it", () => {
-  // actionProc / weekProc / watchProc, one `--stdin` each.
-  const stdinFlags = src.match(/"--stdin"/g) || [];
   assert.equal(
-    stdinFlags.length,
+    (barSrc.match(/Model\.launchSpec\(/g) || []).length,
     3,
-    `expected --stdin on the three launches (action, week, watch), found ${stdinFlags.length}`,
+    "action, week and watch launches must all build specs through Model.launchSpec",
+  );
+  assert.equal(
+    (barSrc.match(/"--stdin"/g) || []).length,
+    0,
+    "--stdin is appended by launchSpec, not per call site",
   );
 
-  includes('var full = args.concat(["--stdin"])', "runAction must add --stdin itself");
   includes("actionProc.stdinEnabled = true", "runAction must open stdin before start");
   includes(
     "actionProc.write(root.pendingActionStdin)",
@@ -75,6 +104,10 @@ test("every backend launch enables stdin, writes the payload and closes it", () 
     "watchProc.write(root.pendingWatchStdin)",
     "the watch payload must be written after start",
   );
+
+  for (const proc of ["actionProc", "weekProc", "watchProc"]) {
+    includes(`${proc}.stdinEnabled = false`, `${proc} must close stdin after writing the payload`);
+  }
 });
 
 test("the one argv carry (saving the setting) stays explicit", () => {

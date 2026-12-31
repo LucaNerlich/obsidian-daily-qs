@@ -105,17 +105,8 @@ BarWidget {
   readonly property bool conceal: Model.shouldConceal(status, hideWhenDone, hideWhenEmpty)
   readonly property color urgent: bar ? bar.urgent : Color.urgent
 
-  // Private fields the backend reads from stdin (see `pendingActionStdin`).
-  function privatePayload(fields) {
-    var payload = {}
-    var keys = fields ? Object.keys(fields) : []
-    for (var i = 0; i < keys.length; i++)
-      payload[keys[i]] = fields[keys[i]]
-    if (root.vaultPath !== "")
-      payload.vault = root.vaultPath
-    if (root.archiveFolder !== "")
-      payload.archiveFolder = root.archiveFolder
-    return JSON.stringify(payload)
+  function launchSettings() {
+    return { vault: root.vaultPath, archiveFolder: root.archiveFolder }
   }
 
   function headingArgs() {
@@ -191,23 +182,23 @@ BarWidget {
   }
 
   // Launch one backend action. `fields` carries the command's todo fields
-  // (text/expectText); the private payload (with the vault root and archive
-  // pattern) and the --stdin flag are added here so no caller can forget
-  // either.
+  // (text/expectText); Model.launchSpec packages the private payload (vault
+  // root, archive pattern, fields) on stdin and appends --stdin so no caller
+  // can put private data on argv.
   function runAction(args, fields) {
     if (!args || !args.length) return
     if (actionProc.running) {
       root.actionQueue.push({ args: args, fields: fields })
       return
     }
-    var full = args.concat(["--stdin"])
-    root.pendingActionArgs = full
-    root.pendingActionStdin = root.privatePayload(fields)
+    var spec = Model.launchSpec(args, fields, root.launchSettings())
+    root.pendingActionArgs = spec.args
+    root.pendingActionStdin = spec.stdin
     actionProc.retried = false
     actionProc.lastError = ""
     // stdinEnabled must be true before start; write() is a no-op otherwise.
     actionProc.stdinEnabled = true
-    actionProc.command = [root.actionBinary].concat(full)
+    actionProc.command = [root.actionBinary].concat(spec.args)
     actionProc.running = true
   }
 
@@ -228,10 +219,11 @@ BarWidget {
   function refreshWeek() {
     var d = root.viewDate || Model.todayIso()
     // Same heading filter as the day view, so the strip agrees with the panel.
-    root.pendingWeekStdin = root.privatePayload(null)
+    var spec = Model.launchSpec(
+      ["week", "--date", d].concat(root.headingArgs()), null, root.launchSettings())
+    root.pendingWeekStdin = spec.stdin
     weekProc.stdinEnabled = true
-    weekProc.command = [root.actionBinary].concat(
-      ["week", "--date", d].concat(root.headingArgs()).concat(["--stdin"]))
+    weekProc.command = [root.actionBinary].concat(spec.args)
     weekProc.running = true
   }
 
@@ -462,10 +454,11 @@ BarWidget {
     onTriggered: {
       if (root.watchBinaryExhausted) return
       if (root.watchBinary === "") return
-      root.pendingWatchStdin = root.privatePayload(null)
+      var spec = Model.launchSpec(
+        ["watch"].concat(root.headingArgs()), null, root.launchSettings())
+      root.pendingWatchStdin = spec.stdin
       watchProc.stdinEnabled = true
-      watchProc.command = [root.watchBinary].concat(
-        ["watch"].concat(root.headingArgs()).concat(["--stdin"]))
+      watchProc.command = [root.watchBinary].concat(spec.args)
       watchProc.running = true
     }
   }
@@ -500,24 +493,20 @@ BarWidget {
     }
     onRunningChanged: {
       if (actionProc.running) return
-      var failedStart = !actionProc.startedOnce
-      actionProc.startedOnce = false
-      if (!failedStart || root.pendingActionArgs.length === 0) {
-        actionProc.lastError = ""
-        root.pendingActionArgs = []
-        root.pendingActionStdin = ""
-        root.drainActionQueue()
-        return
-      }
-
       var binaryUsed = root.actionBinary
-      if (binaryUsed === root.bundledBinary) {
-        root.actionBundledFailed = true
-      } else if (binaryUsed === root.fallbackBinary) {
-        root.actionFallbackFailed = true
-      }
-
-      if (root.actionBinaryExhausted) {
+      var exit = Model.actionExit({
+        started: actionProc.startedOnce,
+        pending: root.pendingActionArgs.length > 0,
+        retried: actionProc.retried,
+        binary: binaryUsed === root.bundledBinary ? "bundled"
+          : binaryUsed === root.fallbackBinary ? "fallback" : "",
+        bundledFailed: root.actionBundledFailed,
+        fallbackFailed: root.actionFallbackFailed
+      })
+      actionProc.startedOnce = false
+      root.actionBundledFailed = exit.bundledFailed
+      root.actionFallbackFailed = exit.fallbackFailed
+      if (exit.kind === "exhausted") {
         root.viewFailureSeq += 1
         root.view = Object.assign({}, root.view, Model.backendFailure(actionProc.lastError, root.hostArch))
         root.pendingActionArgs = []
@@ -525,18 +514,20 @@ BarWidget {
         root.drainActionQueue()
         return
       }
-
-      if (actionProc.retried) {
-        actionProc.retried = false
-        root.pendingActionArgs = []
-        root.pendingActionStdin = ""
-        root.drainActionQueue()
+      if (exit.kind === "retry") {
+        actionProc.retried = true
+        actionProc.stdinEnabled = true
+        actionProc.command = [root.actionBinary].concat(root.pendingActionArgs)
+        actionProc.running = true
         return
       }
-      actionProc.retried = true
-      actionProc.stdinEnabled = true
-      actionProc.command = [root.actionBinary].concat(root.pendingActionArgs)
-      actionProc.running = true
+      if (exit.kind === "done")
+        actionProc.lastError = ""
+      else
+        actionProc.retried = false
+      root.pendingActionArgs = []
+      root.pendingActionStdin = ""
+      root.drainActionQueue()
     }
   }
 
