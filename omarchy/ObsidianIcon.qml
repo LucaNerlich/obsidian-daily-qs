@@ -9,7 +9,7 @@ Item {
   id: root
 
   property color color: Color.foreground
-  property real iconSize: Style.font.display
+  property real iconSize: Style.space(24)
 
   // Official simple-icons path is in a 24×24 viewBox.
   readonly property real viewBox: 24

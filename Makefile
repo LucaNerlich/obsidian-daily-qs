@@ -29,7 +29,7 @@ plugin-test:
 
 validate:
 	omarchy plugin validate .
-	qmllint -I "$(OMARCHY_PATH)/shell" omarchy/BarWidget.qml omarchy/Panel.qml
+	qmllint -I "$(OMARCHY_PATH)/shell" omarchy/BarWidget.qml omarchy/Panel.qml omarchy/Tokens.qml
 
 fmt:
 	$(CARGO) fmt

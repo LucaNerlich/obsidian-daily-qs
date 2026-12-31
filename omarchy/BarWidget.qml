@@ -542,12 +542,12 @@ BarWidget {
     labelVisible: false
     hasVisualContent: true
     concealed: root.conceal
-    fixedWidth: vertical ? -1 : contentRow.implicitWidth + tokens.space16
+    fixedWidth: vertical ? -1 : contentRow.implicitWidth + tokens.barPaddingX
     foreground: root.status.state === "error" ? root.urgent : Color.bar.text
     activeColor: Color.bar.active
     active: root.status.state === "error" || root.status.carryOverCount > 0
-    horizontalMargin: tokens.space8
-    verticalPadding: tokens.space4
+    horizontalMargin: tokens.barMarginX
+    verticalPadding: tokens.barPaddingY
     tooltipText: root.tooltipText
     onPressed: function(buttonCode) {
       if (buttonCode === Qt.LeftButton) root.toggle()
@@ -563,10 +563,27 @@ BarWidget {
       anchors.centerIn: parent
       spacing: tokens.inlineGap
 
-      ObsidianIcon {
+      Item {
+        width: tokens.barIconSize
+        height: tokens.barIconSize
         anchors.verticalCenter: parent.verticalCenter
-        iconSize: tokens.barIconSize
-        color: button.iconColor
+
+        ObsidianIcon {
+          anchors.fill: parent
+          iconSize: tokens.barIconSize
+          color: button.iconColor
+        }
+
+        Rectangle {
+          visible: button.vertical && root.status.state === "ok"
+            && root.status.exists && root.status.openCount > 0
+          anchors.right: parent.right
+          anchors.top: parent.top
+          width: tokens.indicatorDotSize
+          height: width
+          radius: width / 2
+          color: button.iconColor
+        }
       }
 
       Text {
@@ -576,7 +593,7 @@ BarWidget {
         textFormat: Text.PlainText
         color: button.iconColor
         font.family: button.fontFamily
-        font.pixelSize: Style.font.caption
+        font.pixelSize: tokens.fontCaption
         font.bold: true
       }
     }

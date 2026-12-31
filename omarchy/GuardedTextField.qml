@@ -2,6 +2,7 @@ import QtQuick
 import QtQuick.Controls as Controls
 import Quickshell
 import Quickshell.Io
+import qs.Commons
 import qs.Ui
 
 // Permanently read-only TextField that edits from key events and pastes only
@@ -17,6 +18,7 @@ TextField {
 
   readOnly: true
   cursorVisible: activeFocus
+  verticalPadding: Style.space(4)
 
   // Optional hook: return true to consume a key before built-in editing.
   property var interceptKey: null
@@ -238,7 +240,7 @@ TextField {
   cursorDelegate: Rectangle {
     id: guardedCaret
     property bool blinkOn: true
-    width: 1
+    width: Math.max(1, Style.normalBorderWidth)
     color: root.color
     visible: root.activeFocus && blinkOn
     function restartBlink() {

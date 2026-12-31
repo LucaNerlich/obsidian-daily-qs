@@ -120,7 +120,7 @@ omarchy bar set luca.obsidian-daily archiveFolder 'dailies/_archive/YYYY'
   - `e` edits, `x` deletes, `[`/`]` outdent/indent, `u` undoes the last mutation
     (undoing a defer restores both days; a tomorrow note created by the
     defer is deleted again).
-  - Week strip jumps between days; ◀ / ● / ▶ also navigate.
+  - Week strip jumps between days; ← / Today / → also navigate.
   - Search: `/`; open-only toggle; carry over; open in Obsidian. Carry over
     shows on today when a previous daily note still holds open todos — it
     uses the most recent such note within the last 30 days (weekend/vacation
@@ -208,7 +208,7 @@ cargo test --all-targets
 node omarchy/model.test.mjs
 node omarchy/widget-argv.test.mjs
 omarchy plugin validate .
-qmllint -I "$OMARCHY_PATH/shell" omarchy/BarWidget.qml omarchy/Panel.qml
+qmllint -I "$OMARCHY_PATH/shell" omarchy/BarWidget.qml omarchy/Panel.qml omarchy/Tokens.qml
 ```
 
 `make bundle` rebuilds the musl backends for x86_64 and aarch64 into `omarchy/bin/` (Linux). `make verify-bundle` is the marketplace gate. The committed bundles are refreshed only in the release PR: feature PRs leave `omarchy/bin/` alone, and CI accepts a bundle that trails `src/` there (it verifies strictly whenever a change — or a tag — touches the bundle).
