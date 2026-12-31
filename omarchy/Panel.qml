@@ -14,9 +14,8 @@ Panel {
 
   property var anchorItem: null
   property var hostWidget: null
-  readonly property var barIdentity: hostWidget || root
-  readonly property var watcher: hostWidget || root
-  readonly property bool hasWatcher: watcher !== null && watcher !== root
+  readonly property var watcher: hostWidget
+  readonly property bool hasWatcher: hostWidget !== null
 
   readonly property color foreground: bar ? bar.foreground : Color.foreground
   readonly property color urgent: bar ? bar.urgent : Color.urgent
@@ -29,12 +28,12 @@ Panel {
   // Already normalized by `BarWidget.sortOrderSetting`.
   property string sortOrder: hasWatcher ? String(watcher.sortOrderSetting || "default") : "default"
   property string searchText: ""
-  property int selectedIndex: -1
-  property int editingLine: -1
-  property string editingOriginal: ""
-  property int pendingAppendCount: 0
-  property bool todoMenuOpen: false
-  property var todoMenuTodo: null
+  property var viewState: Model.panelState()
+  readonly property int selectedIndex: root.viewState.selectedIndex
+  readonly property int editingLine: root.viewState.editingLine
+  readonly property int pendingAppendCount: root.viewState.pendingAppendCount
+  readonly property bool todoMenuOpen: root.viewState.todoMenuOpen
+  readonly property var todoMenuTodo: root.viewState.todoMenuTodo
   property real todoMenuX: 0
   property real todoMenuY: 0
 
@@ -51,6 +50,11 @@ Panel {
   readonly property color iconColor: root.status.state === "error" ? root.urgent : root.foreground
   readonly property var selectedTodo: (selectedIndex >= 0 && selectedIndex < shownTodos.length)
     ? shownTodos[selectedIndex] : null
+
+  function applyPanel(event) {
+    root.viewState = Model.panelReduce(root.viewState, event)
+    return root.viewState
+  }
 
   function clearSearch() {
     root.searchText = ""
@@ -86,14 +90,10 @@ Panel {
       underLine = root.selectedTodo.line
     if (underSelected !== true) {
       root.clearSearch()
-      root.pendingAppendCount += 1
+      root.applyPanel({ type: "appendStarted" })
     }
     root.call("addTodo", [inputField.text, underLine])
     inputField.text = ""
-  }
-
-  function deleteSelected() {
-    root.deleteTodo(root.selectedTodo)
   }
 
   function todoAction(name, todo) {
@@ -107,14 +107,12 @@ Panel {
   }
 
   function closeTodoMenu() {
-    root.todoMenuOpen = false
-    root.todoMenuTodo = null
+    root.applyPanel({ type: "closeMenu" })
   }
 
   function openTodoMenu(item, todo) {
     if (!item || !todo) return
-    root.todoMenuTodo = todo
-    root.todoMenuOpen = true
+    root.applyPanel({ type: "openMenu", todo: todo })
     Qt.callLater(function() {
       if (!root.todoMenuOpen || !item || !todoMenuCard) return
       var p = item.mapToItem(keyCatcher, 0, item.height)
@@ -138,41 +136,30 @@ Panel {
   }
 
   function switchPanel(direction) {
+    // Panel only exists inside BarWidget; there is no standalone identity.
+    if (!root.hostWidget) return false
     if (root.bar && typeof root.bar.switchPanelFrom === "function")
-      return root.bar.switchPanelFrom(root.barIdentity, direction)
+      return root.bar.switchPanelFrom(root.hostWidget, direction)
     return false
   }
 
   function cancelEdit() {
-    root.editingLine = -1
-    root.editingOriginal = ""
+    root.applyPanel({ type: "cancelEdit" })
   }
 
   function startEdit(todo) {
     if (!todo) return
-    root.editingLine = todo.line
-    root.editingOriginal = todo.text
+    root.applyPanel({ type: "startEdit", todo: todo })
   }
 
   function commitEdit(line, newText) {
-    var trimmed = String(newText || "").trim()
-    if (trimmed === "" || trimmed === root.editingOriginal) {
-      root.cancelEdit()
-      return
-    }
-    root.call("editTodo", [line, root.editingOriginal, trimmed])
+    var cmd = Model.panelEditCommand(root.viewState, newText)
+    if (cmd) root.call("editTodo", [line, cmd.expectText, cmd.text])
     root.cancelEdit()
   }
 
   function moveSelection(dy) {
-    if (root.shownTodos.length === 0) {
-      root.selectedIndex = -1
-      return
-    }
-    if (root.selectedIndex < 0)
-      root.selectedIndex = dy > 0 ? 0 : root.shownTodos.length - 1
-    else
-      root.selectedIndex = Math.max(0, Math.min(root.shownTodos.length - 1, root.selectedIndex + dy))
+    root.applyPanel({ type: "move", dy: dy, count: root.shownTodos.length })
     root.scrollSelectedIntoView()
   }
 
@@ -210,38 +197,22 @@ Panel {
     }
   }
 
-  function clampSelection() {
-    if (root.shownTodos.length === 0) {
-      root.selectedIndex = -1
-      return
-    }
-    if (root.selectedIndex >= root.shownTodos.length)
-      root.selectedIndex = root.shownTodos.length - 1
-  }
-
   onShownTodosChanged: {
-    root.clampSelection()
-    if (root.editingLine >= 0) {
-      var stillThere = false
-      for (var i = 0; i < root.shownTodos.length; i++) {
-        if (root.shownTodos[i].line === root.editingLine) {
-          stillThere = true
-          break
-        }
-      }
-      if (!stillThere) root.cancelEdit()
-    }
+    root.applyPanel({ type: "shownChanged", todos: root.shownTodos })
   }
 
   onTodosChanged: {
-    if (root.pendingAppendCount > 0 && root.shownTodos.length > 0) {
-      root.pendingAppendCount -= 1
+    var pendingBefore = root.pendingAppendCount
+    var next = root.applyPanel({
+      type: "todosChanged",
+      count: root.shownTodos.length,
+      sortOrder: root.sortOrder
+    })
+    if (pendingBefore > 0 && next.pendingAppendCount < pendingBefore) {
       Qt.callLater(function() {
         if (root.sortOrder === "newest") {
-          root.selectedIndex = 0
           if (panelFlick) panelFlick.contentY = 0
         } else {
-          root.selectedIndex = root.shownTodos.length - 1
           root.scrollSelectedIntoView()
         }
       })
@@ -251,26 +222,21 @@ Panel {
   // `viewFailureSeq` changes on every failure, even a repeated identical one,
   // so the optimistic counter is always disarmed.
   readonly property int viewFailureSeq: hasWatcher ? Number(watcher.viewFailureSeq || 0) : 0
-  onViewFailureSeqChanged: root.pendingAppendCount = 0
+  onViewFailureSeqChanged: root.applyPanel({ type: "viewFailed" })
 
   onDateChanged: {
-    root.selectedIndex = -1
-    root.cancelEdit()
-    root.closeTodoMenu()
+    root.applyPanel({ type: "dateChanged" })
     if (panelFlick) panelFlick.contentY = 0
   }
 
   onOpenedChanged: {
     if (root.opened) {
       root.clearSearch()
-      root.selectedIndex = -1
-      root.cancelEdit()
-      root.closeTodoMenu()
+      root.applyPanel({ type: "open" })
       if (panelFlick) panelFlick.contentY = 0
       Qt.callLater(root.focusCapture)
     } else {
-      root.cancelEdit()
-      root.closeTodoMenu()
+      root.applyPanel({ type: "close" })
     }
   }
 
@@ -341,7 +307,7 @@ Panel {
       }
       onTabRequested: function(direction) { root.switchPanel(direction) }
       onActivateRequested: root.activateSelected()
-      onDeleteRequested: root.deleteSelected()
+      onDeleteRequested: root.deleteTodo(root.selectedTodo)
       onTextKey: function(t) {
         if (t === "/" && root.searchAvailable) {
           searchField.forceActiveFocus()
@@ -726,7 +692,7 @@ Panel {
                       cursorShape: Qt.PointingHandCursor
                       acceptedButtons: Qt.LeftButton | Qt.RightButton
                       onClicked: function(mouse) {
-                        root.selectedIndex = index
+                        root.applyPanel({ type: "select", index: index })
                         if (mouse.button === Qt.RightButton) {
                           root.openTodoMenu(todoRow, modelData)
                           return
@@ -737,7 +703,7 @@ Panel {
                         }
                       }
                       onDoubleClicked: {
-                        root.selectedIndex = index
+                        root.applyPanel({ type: "select", index: index })
                         root.closeTodoMenu()
                         root.startEdit(modelData)
                       }
@@ -779,7 +745,7 @@ Panel {
                           hoverEnabled: true
                           cursorShape: Qt.PointingHandCursor
                           onClicked: function(mouse) {
-                            root.selectedIndex = index
+                            root.applyPanel({ type: "select", index: index })
                             if (root.todoMenuOpen) {
                               root.closeTodoMenu()
                             }
@@ -834,7 +800,7 @@ Panel {
                         size: Style.space(20)
                         onHovered: function(h) { isHovered = h }
                         onClicked: {
-                          root.selectedIndex = index
+                          root.applyPanel({ type: "select", index: index })
                           if (root.todoMenuOpen) root.closeTodoMenu()
                           root.deleteTodo(modelData)
                         }

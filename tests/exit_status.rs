@@ -5,7 +5,6 @@
 
 mod common;
 
-use std::fs;
 use std::io::Write;
 use std::process::Stdio;
 
@@ -73,7 +72,7 @@ fn a_closed_stdout_reports_success_and_does_not_panic() {
 #[test]
 fn a_failed_write_exits_non_zero() {
     let dir = Dir::new();
-    let sink = fs::File::create("/dev/full").unwrap();
+    let sink = std::fs::File::create("/dev/full").unwrap();
     let status = dir
         .cli(&["status"])
         .stdout(sink)

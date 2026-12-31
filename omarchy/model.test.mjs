@@ -286,6 +286,102 @@ test("shiftDate", () => {
   assert.equal(Model.shiftDate("bad", 1), "");
 });
 
+test("panel selection moves and clamps with the visible list", () => {
+  let state = Model.panelState();
+  state = Model.panelReduce(state, { type: "move", dy: 1, count: 0 });
+  assert.equal(state.selectedIndex, -1);
+  state = Model.panelReduce(state, { type: "move", dy: 1, count: 3 });
+  assert.equal(state.selectedIndex, 0);
+  state = Model.panelReduce(state, { type: "move", dy: 1, count: 3 });
+  assert.equal(state.selectedIndex, 1);
+  state = Model.panelReduce(state, { type: "move", dy: 1, count: 3 });
+  assert.equal(state.selectedIndex, 2);
+  state = Model.panelReduce(state, { type: "move", dy: 1, count: 3 });
+  assert.equal(state.selectedIndex, 2);
+  state = Model.panelReduce(state, { type: "move", dy: -10, count: 3 });
+  assert.equal(state.selectedIndex, 0);
+  state = Model.panelReduce(Model.panelState({ selectedIndex: 1 }), { type: "select", index: 2 });
+  assert.equal(state.selectedIndex, 2);
+});
+
+test("panel clamps selection and cancels stale edit when visible todos change", () => {
+  let state = Model.panelReduce(Model.panelState(), { type: "select", index: 4 });
+  state = Model.panelReduce(state, { type: "startEdit", todo: { line: 9, text: "old" } });
+  state = Model.panelReduce(state, {
+    type: "shownChanged",
+    todos: [{ line: 1, text: "a" }, { line: 2, text: "b" }],
+  });
+  assert.equal(state.selectedIndex, 1);
+  assert.equal(state.editingLine, -1);
+  assert.equal(state.editingOriginal, "");
+  state = Model.panelReduce(
+    Model.panelState({ selectedIndex: 1, editingLine: 2, editingOriginal: "b" }),
+    {
+      type: "shownChanged",
+      todos: [{ line: 1, text: "a" }, { line: 2, text: "b" }],
+    },
+  );
+  assert.equal(state.selectedIndex, 1);
+  assert.equal(state.editingLine, 2);
+  const empty = Model.panelReduce(state, { type: "shownChanged", todos: [] });
+  assert.equal(empty.selectedIndex, -1);
+  assert.equal(empty.editingLine, -1);
+});
+
+test("panel optimistic append selects the new todo and failure disarms it", () => {
+  let state = Model.panelReduce(Model.panelState(), { type: "appendStarted" });
+  assert.equal(state.pendingAppendCount, 1);
+  state = Model.panelReduce(state, { type: "todosChanged", count: 3, sortOrder: "newest" });
+  assert.equal(state.pendingAppendCount, 0);
+  assert.equal(state.selectedIndex, 0);
+  let appended = Model.panelReduce(Model.panelState({ selectedIndex: 0 }), {
+    type: "appendStarted",
+  });
+  appended = Model.panelReduce(appended, {
+    type: "todosChanged",
+    count: 3,
+    sortOrder: "default",
+  });
+  assert.equal(appended.selectedIndex, 2);
+  const failed = Model.panelReduce(appended, { type: "viewFailed" });
+  assert.equal(failed.pendingAppendCount, 0);
+  const armed = Model.panelReduce(Model.panelState(), { type: "appendStarted" });
+  assert.equal(Model.panelReduce(armed, { type: "viewFailed" }).pendingAppendCount, 0);
+});
+
+test("panel date/open/close reset edit and menu state", () => {
+  const busy = Model.panelState({
+    selectedIndex: 2,
+    editingLine: 5,
+    editingOriginal: "x",
+    todoMenuOpen: true,
+    todoMenuTodo: { line: 5, text: "x" },
+  });
+  for (const type of ["dateChanged", "open", "close"]) {
+    const next = Model.panelReduce(busy, { type });
+    assert.equal(next.editingLine, -1);
+    assert.equal(next.editingOriginal, "");
+    assert.equal(next.todoMenuOpen, false);
+    assert.equal(next.todoMenuTodo, null);
+    if (type === "close") assert.equal(next.selectedIndex, 2);
+    else assert.equal(next.selectedIndex, -1);
+  }
+});
+
+test("panel edit command trims and ignores unchanged/empty text", () => {
+  const state = Model.panelState({ editingLine: 3, editingOriginal: "old" });
+  assert.equal(Model.panelEditCommand(state, "  "), null);
+  assert.equal(Model.panelEditCommand(state, " old "), null);
+  const cmd = Model.panelEditCommand(state, " new ");
+  assert.equal(cmd.line, 3);
+  assert.equal(cmd.expectText, "old");
+  assert.equal(cmd.text, "new");
+  const menu = Model.panelReduce(state, { type: "openMenu", todo: { line: 3, text: "old" } });
+  assert.equal(menu.todoMenuOpen, true);
+  assert.equal(menu.todoMenuTodo.line, 3);
+  assert.equal(Model.panelReduce(menu, { type: "closeMenu" }).todoMenuOpen, false);
+});
+
 test("emptyMessage", () => {
   assert.match(
     Model.emptyMessage({ state: "ok", exists: false, todos: [] }, false),
