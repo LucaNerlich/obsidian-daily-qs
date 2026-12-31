@@ -12,6 +12,8 @@ BarWidget {
   id: root
   moduleName: "luca.obsidian-daily"
 
+  Tokens { id: tokens }
+
   function decodeFileUrl(urlString) {
     var path = String(urlString).replace(/^file:\/\//, "")
     try {
@@ -101,7 +103,6 @@ BarWidget {
 
   readonly property string labelText: Model.labelText(status)
   readonly property string tooltipText: Model.tooltipText(status)
-  readonly property real progress: Model.progressRatio(status)
   readonly property bool conceal: Model.shouldConceal(status, hideWhenDone, hideWhenEmpty)
   readonly property color urgent: bar ? bar.urgent : Color.urgent
 
@@ -541,12 +542,12 @@ BarWidget {
     labelVisible: false
     hasVisualContent: true
     concealed: root.conceal
-    fixedWidth: vertical ? -1 : contentRow.implicitWidth + Style.space(16)
+    fixedWidth: vertical ? -1 : contentRow.implicitWidth + tokens.space16
     foreground: root.status.state === "error" ? root.urgent : Color.bar.text
     activeColor: Color.bar.active
     active: root.status.state === "error" || root.status.carryOverCount > 0
-    horizontalMargin: 8.5
-    verticalPadding: 6
+    horizontalMargin: tokens.space8
+    verticalPadding: tokens.space4
     tooltipText: root.tooltipText
     onPressed: function(buttonCode) {
       if (buttonCode === Qt.LeftButton) root.toggle()
@@ -560,37 +561,12 @@ BarWidget {
     Row {
       id: contentRow
       anchors.centerIn: parent
-      spacing: Style.space(5)
+      spacing: tokens.inlineGap
 
-      Item {
-        width: Style.space(14)
-        height: width
+      ObsidianIcon {
         anchors.verticalCenter: parent.verticalCenter
-
-        // Progress ring behind the mark.
-        Rectangle {
-          anchors.fill: parent
-          radius: width / 2
-          color: "transparent"
-          border.width: 1.5
-          border.color: Qt.rgba(button.iconColor.r, button.iconColor.g, button.iconColor.b, 0.25)
-        }
-        Rectangle {
-          anchors.fill: parent
-          radius: width / 2
-          color: "transparent"
-          border.width: 1.5
-          border.color: button.iconColor
-          // Approximate fill via opacity when progress high; full ring otherwise.
-          opacity: 0.15 + 0.85 * root.progress
-          visible: root.status.state === "ok" && root.status.exists
-        }
-
-        ObsidianIcon {
-          anchors.centerIn: parent
-          iconSize: Style.space(11)
-          color: button.iconColor
-        }
+        iconSize: tokens.barIconSize
+        color: button.iconColor
       }
 
       Text {

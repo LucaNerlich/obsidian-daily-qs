@@ -12,6 +12,8 @@ Panel {
   moduleName: "luca.obsidian-daily"
   manageIpc: false
 
+  Tokens { id: tokens }
+
   property var anchorItem: null
   property var hostWidget: null
   readonly property var watcher: hostWidget
@@ -22,7 +24,6 @@ Panel {
   readonly property color dim: Qt.darker(foreground, 1.45)
   readonly property color accent: Color.accent
   readonly property string fontFamily: bar ? bar.fontFamily : Style.font.family
-  readonly property real todoHoverOverflow: Style.space(6)
 
   property bool openOnly: hasWatcher ? watcher.openOnlyDefault === true : false
   // Already normalized by `BarWidget.sortOrderSetting`.
@@ -116,7 +117,7 @@ Panel {
     Qt.callLater(function() {
       if (!root.todoMenuOpen || !item || !todoMenuCard) return
       var p = item.mapToItem(keyCatcher, 0, item.height)
-      var pad = Style.space(8)
+      var pad = tokens.rowGap
       var w = todoMenuCard.width
       var h = todoMenuCard.height
       root.todoMenuX = Math.max(pad, Math.min(p.x, keyCatcher.width - w - pad))
@@ -172,7 +173,7 @@ Panel {
     if (!panelFlick || !item) return
     Qt.callLater(function() {
       if (!item) return
-      var margin = Style.space(6)
+      var margin = tokens.rowGap
       var point = item.mapToItem(panelFlick.contentItem, 0, 0)
       var top = point.y
       var bottom = top + item.height
@@ -250,12 +251,17 @@ Panel {
   component ActionButton: PanelActionButton {
     foreground: root.foreground
     fontFamily: root.fontFamily
+    fontSize: Style.font.body
+    size: tokens.controlSize
   }
 
   component TextButton: Button {
     bordered: true
     foreground: root.foreground
     fontFamily: root.fontFamily
+    fontSize: Style.font.caption
+    horizontalPadding: tokens.controlPaddingX
+    verticalPadding: tokens.controlPaddingY
   }
 
   component CheckMark: BorderSurface {
@@ -284,14 +290,14 @@ Panel {
     bar: root.bar
     open: root.opened
     focusTarget: keyCatcher
-    contentWidth: panel.fittedContentWidth(Style.space(400))
+    contentWidth: panel.fittedContentWidth(tokens.panelMaxWidth)
     contentHeight: panel.fittedContentHeight(
       headerColumn.implicitHeight
         + (root.vaultSetupError
           ? 0
-          : Style.space(8) + todoViewportContent.implicitHeight
-            + Style.space(12) + addTodoFooter.implicitHeight),
-      Style.space(580))
+          : tokens.sectionGap + todoViewportContent.implicitHeight
+            + tokens.sectionGap + addTodoFooter.implicitHeight),
+      tokens.panelMaxHeight)
 
     PanelKeyCatcher {
       id: keyCatcher
@@ -331,7 +337,7 @@ Panel {
         anchors.top: parent.top
         anchors.left: parent.left
         anchors.right: parent.right
-        spacing: Style.space(12)
+        spacing: tokens.sectionGap
 
           PanelHero {
             width: parent.width
@@ -348,32 +354,34 @@ Panel {
             }
 
             trailingControl: Component {
-              Row {
-                spacing: Style.space(4)
+              RowLayout {
+                spacing: tokens.inlineGap
 
                 ActionButton {
+                  Layout.alignment: Qt.AlignVCenter
                   iconText: "\u25C0"
                   tooltipText: "Previous day"
                   onClicked: root.navigate("shiftView", [-1])
                 }
 
-                ActionButton {
-                  iconText: "\u25CF"
-                  tooltipText: "Today"
+                TextButton {
+                  Layout.alignment: Qt.AlignVCenter
+                  text: "Today"
                   visible: !root.status.isToday
                   onClicked: root.navigate("goToday")
                 }
 
                 ActionButton {
+                  Layout.alignment: Qt.AlignVCenter
                   iconText: "\u25B6"
                   tooltipText: "Next day"
                   onClicked: root.navigate("shiftView", [1])
                 }
 
                 ActionButton {
+                  Layout.alignment: Qt.AlignVCenter
                   iconText: "\u2197"
                   tooltipText: "Open in Obsidian"
-                  y: 2
                   onClicked: root.call("openInObsidian")
                 }
               }
@@ -388,8 +396,17 @@ Panel {
           // Guided vault setup when the path is missing or invalid.
           Column {
             width: parent.width
-            spacing: Style.space(10)
+            spacing: tokens.formGap
             visible: root.vaultSetupError
+
+            PanelSectionHeader {
+              width: parent.width
+              text: "Connect your vault"
+              color: root.foreground
+              foreground: root.foreground
+              fontFamily: root.fontFamily
+              fontSize: Style.font.title
+            }
 
             PlainText {
               width: parent.width
@@ -419,13 +436,13 @@ Panel {
           // Main todo chrome — hidden while vault setup is required.
           Column {
             width: parent.width
-            spacing: Style.space(12)
+            spacing: tokens.sectionGap
             visible: !root.vaultSetupError
 
             // Week strip: seven day cells with open-count dots.
             RowLayout {
               width: parent.width
-              spacing: Style.space(4)
+              spacing: tokens.inlineGap
               visible: root.weekDays.length > 0
 
               Repeater {
@@ -434,30 +451,32 @@ Panel {
                 delegate: CursorSurface {
                   id: dayCell
                   required property var modelData
+                  property bool hovered: dayMouse.containsMouse
                   Layout.fillWidth: true
-                  Layout.preferredHeight: Style.space(48)
+                  Layout.preferredHeight: tokens.dayCellHeight
                   foreground: root.foreground
                   accent: root.accent
-                  hasCursor: false
+                  hasCursor: dayCell.hovered
                   current: modelData.date === root.date
                   bordered: true
 
                   MouseArea {
+                    id: dayMouse
                     anchors.fill: parent
+                    hoverEnabled: true
                     cursorShape: Qt.PointingHandCursor
                     onClicked: root.navigate("goToDate", [modelData.date])
                   }
 
                   Column {
                     anchors.centerIn: parent
-                    spacing: Style.space(3)
+                    spacing: tokens.inlineGap
 
                     PlainText {
                       anchors.horizontalCenter: parent.horizontalCenter
                       text: Model.weekdayShort(modelData.date)
                       color: modelData.isToday ? root.accent : root.dim
                       font.pixelSize: Style.font.caption
-                      font.bold: modelData.date === root.date
                     }
 
                     PlainText {
@@ -466,16 +485,17 @@ Panel {
                         var parts = String(modelData.date || "").split("-")
                         return parts.length === 3 ? String(Number(parts[2])) : ""
                       }
-                      color: modelData.date === root.date ? root.foreground : root.dim
-                      font.pixelSize: Style.font.bodySmall
+                      color: modelData.date === root.date ? root.foreground
+                        : (modelData.isToday ? root.accent : root.dim)
+                      font.pixelSize: Style.font.body
                       font.bold: modelData.date === root.date
                     }
 
                     Rectangle {
                       id: weekDayDot
                       anchors.horizontalCenter: parent.horizontalCenter
-                      width: Style.space(6)
-                      height: Style.space(6)
+                      width: tokens.dayDotSize
+                      height: tokens.dayDotSize
                       radius: width / 2
                       // Solid dot for days with open work; hollow dot for
                       // days that only hold done todos (e.g. archived notes).
@@ -483,14 +503,14 @@ Panel {
                       readonly property bool hasDone: modelData.exists && modelData.doneCount > 0
                       visible: hasOpen || hasDone
                       color: hasOpen ? (modelData.date === root.date ? root.accent : root.foreground) : "transparent"
-                      border.width: hasOpen ? 0 : Math.max(1, Style.space(0.5))
+                      border.width: hasOpen ? 0 : tokens.hairline
                       border.color: modelData.date === root.date ? root.accent : root.foreground
-                      opacity: modelData.exists ? 1.0 : 0.45
+                      opacity: modelData.exists ? 1.0 : tokens.mutedOpacity
                     }
 
                     Item {
-                      width: Style.space(6)
-                      height: Style.space(6)
+                      width: tokens.dayDotSize
+                      height: tokens.dayDotSize
                       visible: !weekDayDot.visible
                     }
                   }
@@ -500,17 +520,17 @@ Panel {
 
             Column {
               width: parent.width
-              spacing: Style.space(8)
+              spacing: tokens.rowGap
 
               RowLayout {
                 width: parent.width
-                spacing: Style.space(6)
+                spacing: tokens.rowGap
                 visible: root.searchAvailable
 
                 GuardedTextField {
                   id: searchField
                   Layout.fillWidth: true
-                  placeholderText: "Search todos… ( / )"
+                  placeholderText: "Search todos…"
                   foreground: root.foreground
                   font.family: root.fontFamily
                   font.pixelSize: Style.font.body
@@ -548,9 +568,7 @@ Panel {
 
                 TextButton {
                   text: "Carry over " + root.status.carryOverCount
-                  fontSize: Style.font.caption
-                  horizontalPadding: Style.space(10)
-                  verticalPadding: Style.space(4)
+                    + (root.status.carryOverCount === 1 ? " todo" : " todos")
                   onClicked: root.call("carryOver")
                 }
               }
@@ -558,7 +576,7 @@ Panel {
 
             RowLayout {
               width: parent.width
-              spacing: Style.space(8)
+              spacing: tokens.rowGap
               visible: root.todos.length > 0
 
               PanelSectionHeader {
@@ -575,22 +593,22 @@ Panel {
                 id: hideDoneCheck
                 text: "Hide done"
                 checked: root.openOnly
-                spacing: Style.space(5)
+                spacing: tokens.rowGap
                 leftPadding: 0
                 rightPadding: 0
                 topPadding: 0
                 bottomPadding: 0
                 Layout.alignment: Qt.AlignVCenter
-                Layout.topMargin: 4
                 onToggled: root.openOnly = checked
 
                 indicator: CheckMark {
-                  implicitWidth: Style.space(14)
-                  implicitHeight: Style.space(14)
+                  implicitWidth: tokens.checkboxSize
+                  implicitHeight: tokens.checkboxSize
                   x: 0
                   y: (hideDoneCheck.height - height) / 2
-                  radius: Math.max(2, Style.cornerRadius * 0.4)
+                  radius: tokens.checkRadius
                   markChecked: hideDoneCheck.checked
+                  markHovered: hideDoneCheck.hovered
                 }
 
                 contentItem: PlainText {
@@ -598,27 +616,22 @@ Panel {
                   text: hideDoneCheck.text
                   color: root.dim
                   font.pixelSize: Style.font.caption
-                  font.bold: true
                   verticalAlignment: Text.AlignVCenter
                 }
               }
 
-              ActionButton {
+              TextButton {
                 id: sortButton
                 Layout.alignment: Qt.AlignVCenter
-                Layout.topMargin: 4
-                iconText: root.sortOrder === "newest" ? "\u2193" : (root.sortOrder === "openFirst" ? "\u21C5" : (root.sortOrder === "alphabetical" ? "A" : "\u2191"))
-                tooltipText: {
-                  if (root.sortOrder === "newest") return "Sort: Newest first (click to cycle)"
-                  if (root.sortOrder === "openFirst") return "Sort: Unchecked first (click to cycle)"
-                  if (root.sortOrder === "alphabetical") return "Sort: Alphabetical (click to cycle)"
-                  return "Sort: File order (click to cycle)"
-                }
+                text: root.sortOrder === "newest" ? "Sort: Newest"
+                  : root.sortOrder === "openFirst" ? "Sort: Open first"
+                  : root.sortOrder === "alphabetical" ? "Sort: A–Z"
+                  : "Sort: File"
                 onClicked: {
-                  if (root.sortOrder === "newest") root.sortOrder = "openFirst"
-                  else if (root.sortOrder === "openFirst") root.sortOrder = "alphabetical"
-                  else if (root.sortOrder === "alphabetical") root.sortOrder = "default"
-                  else root.sortOrder = "newest"
+                  root.sortOrder = root.sortOrder === "newest" ? "openFirst"
+                    : root.sortOrder === "openFirst" ? "alphabetical"
+                    : root.sortOrder === "alphabetical" ? "default"
+                    : "newest"
                 }
               }
             }
@@ -628,13 +641,13 @@ Panel {
       Flickable {
         id: panelFlick
         anchors.top: headerColumn.bottom
-        anchors.topMargin: visible ? Style.space(8) : 0
+        anchors.topMargin: visible ? tokens.sectionGap : 0
         anchors.left: parent.left
-        anchors.leftMargin: -root.todoHoverOverflow
+        anchors.leftMargin: -tokens.hoverBleed
         anchors.right: parent.right
-        anchors.rightMargin: -root.todoHoverOverflow
+        anchors.rightMargin: -tokens.hoverBleed
         anchors.bottom: addTodoFooter.top
-        anchors.bottomMargin: visible ? Style.space(12) : 0
+        anchors.bottomMargin: visible ? tokens.sectionGap : 0
         visible: !root.vaultSetupError
         contentWidth: width
         contentHeight: todoViewportContent.implicitHeight
@@ -649,11 +662,11 @@ Panel {
           width: panelFlick.width
 
           PlainText {
-            x: root.todoHoverOverflow
-            width: parent.width - root.todoHoverOverflow * 2
+            x: tokens.listInset
+            width: parent.width - tokens.listInset * 2
             visible: root.shownTodos.length === 0
-            topPadding: Style.space(8)
-            bottomPadding: Style.space(8)
+            topPadding: tokens.space24
+            bottomPadding: tokens.space24
             text: root.emptyText
             color: root.dim
             wrapMode: Text.WordWrap
@@ -662,9 +675,9 @@ Panel {
 
           Column {
             id: todoColumn
-            x: root.todoHoverOverflow
-            width: parent.width - root.todoHoverOverflow * 2
-            spacing: Style.space(4)
+            x: tokens.listInset
+            width: parent.width - tokens.listInset * 2
+            spacing: tokens.inlineGap
             visible: root.shownTodos.length > 0
 
                 Repeater {
@@ -676,9 +689,9 @@ Panel {
                     required property int index
                     property int todoIndex: index
                     property bool hovered: todoMouse.containsMouse || checkboxMouse.containsMouse || (deleteButton && deleteButton.isHovered)
-                    x: -root.todoHoverOverflow
-                    width: todoColumn.width + root.todoHoverOverflow * 2
-                    implicitHeight: todoInner.implicitHeight + Style.space(8)
+                    x: -tokens.listInset
+                    width: todoColumn.width + tokens.listInset * 2
+                    implicitHeight: todoInner.implicitHeight + tokens.rowGap
                     foreground: root.foreground
                     accent: root.accent
                     hasCursor: root.selectedIndex === index || todoRow.hovered
@@ -720,20 +733,19 @@ Panel {
                       anchors.left: parent.left
                       anchors.right: parent.right
                       anchors.verticalCenter: parent.verticalCenter
-                      anchors.leftMargin: root.todoHoverOverflow
-                        + (modelData.depth || 0) * Style.space(14)
-                      anchors.rightMargin: root.todoHoverOverflow + Style.space(8)
-                      spacing: Style.space(10)
+                      anchors.leftMargin: tokens.listInset
+                        + (modelData.depth || 0) * tokens.indentStep
+                      anchors.rightMargin: tokens.listInset
+                      spacing: tokens.rowGap
 
                       Item {
-                        Layout.preferredWidth: Style.space(18)
-                        Layout.preferredHeight: Style.space(18)
-                        Layout.alignment: Qt.AlignTop
-                        Layout.topMargin: Style.space(2)
+                        Layout.preferredWidth: tokens.checkboxSize
+                        Layout.preferredHeight: tokens.checkboxSize
+                        Layout.alignment: Qt.AlignVCenter
 
                         CheckMark {
                           anchors.fill: parent
-                          radius: Math.max(2, Style.cornerRadius * 0.45)
+                          radius: tokens.checkRadius
                           markChecked: modelData.checked === true
                           markHovered: checkboxMouse.containsMouse
                         }
@@ -741,7 +753,7 @@ Panel {
                         MouseArea {
                           id: checkboxMouse
                           anchors.fill: parent
-                          anchors.margins: -Style.space(4)
+                          anchors.margins: -tokens.space4
                           hoverEnabled: true
                           cursorShape: Qt.PointingHandCursor
                           onClicked: function(mouse) {
@@ -759,7 +771,7 @@ Panel {
                         Layout.fillWidth: true
                         Layout.alignment: Qt.AlignVCenter
                         visible: root.editingLine === modelData.line
-                        verticalPadding: Style.space(2)
+                        verticalPadding: tokens.controlPaddingY
                         text: modelData.text
                         foreground: root.foreground
                         font.family: root.fontFamily
@@ -796,8 +808,6 @@ Panel {
                         tooltipText: "Delete todo"
                         foreground: root.dim
                         hoverColor: root.urgent
-                        fontSize: Style.font.caption
-                        size: Style.space(20)
                         onHovered: function(h) { isHovered = h }
                         onClicked: {
                           root.applyPanel({ type: "select", index: index })
@@ -819,11 +829,11 @@ Panel {
         anchors.bottom: parent.bottom
         visible: !root.vaultSetupError
         height: visible ? implicitHeight : 0
-        spacing: Style.space(8)
+        spacing: tokens.rowGap
 
         RowLayout {
           width: parent.width
-          spacing: Style.space(6)
+          spacing: tokens.rowGap
 
           GuardedTextField {
             id: inputField
@@ -872,12 +882,12 @@ Panel {
           id: todoMenuCard
           x: root.todoMenuX
           y: root.todoMenuY
-          width: Style.space(180)
-          implicitHeight: todoMenuColumn.implicitHeight + Style.spacing.hairline * 2
+          width: tokens.menuWidth
+          implicitHeight: todoMenuColumn.implicitHeight + tokens.space8
           color: Color.popups.background
           borderSpec: Border.localOrSurfaceSpec("popups", "border", Color.popups.border, Color.popups.border, Style.normalBorderWidth)
           radius: Style.cornerRadius
-          padding: Style.spacing.hairline
+          padding: tokens.space4
 
           Column {
             id: todoMenuColumn
@@ -901,7 +911,7 @@ Panel {
                     ? Style.hoverFillFor(root.urgent, root.urgent)
                     : Style.hoverFillFor(root.foreground, root.accent))
                   : "transparent"
-                radius: Math.max(2, Style.cornerRadius * 0.45)
+                radius: tokens.controlRadius
 
                 PlainText {
                   anchors.left: parent.left
