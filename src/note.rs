@@ -312,7 +312,7 @@ impl<'a> NoteDoc<'a> {
     }
 }
 
-pub(crate) fn parse_todos(content: &str) -> Vec<TodoItem> {
+pub fn parse_todos(content: &str) -> Vec<TodoItem> {
     NoteDoc::parse(content).into_todos()
 }
 
@@ -673,6 +673,21 @@ impl<'v> NoteSession<'v> {
             date,
             path,
         })
+    }
+
+    /// Build a session from an already-resolved vault, config and note path.
+    pub fn from_parts(
+        vault: &'v Vault,
+        config: DailyNotesConfig,
+        path: &Path,
+        date: NaiveDate,
+    ) -> Self {
+        Self {
+            vault,
+            config,
+            date,
+            path: path.to_path_buf(),
+        }
     }
 
     /// Same vault and config, resolved for another date.

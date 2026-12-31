@@ -10,11 +10,10 @@ use serde::Deserialize;
 
 use obsidian_daily_qs::config::{Vault, VaultError};
 use obsidian_daily_qs::status::{Snapshot, State, WeekSummary};
-use obsidian_daily_qs::undo::UndoStore;
 use obsidian_daily_qs::watch;
 use obsidian_daily_qs::{
     add_todo_under, carry_over, defer_todo, delete_todo, edit_todo, open_in_obsidian,
-    read_snapshot, read_snapshot_filtered, set_indent, toggle_todo, week_summary_filtered,
+    read_snapshot_filtered, set_indent, toggle_todo, undo_last, week_summary_filtered,
 };
 
 #[derive(Parser)]
@@ -242,17 +241,11 @@ fn main() -> ExitCode {
         }),
         Command::Indent(at) => on_line(at, &|v, d, l, e| set_indent(v, d, l, e, 1)),
         Command::Outdent(at) => on_line(at, &|v, d, l, e| set_indent(v, d, l, e, -1)),
-        Command::Undo => {
-            let undo = UndoStore::from_env();
-            emit(
-                resolve()
-                    .and_then(|vault| {
-                        let date = undo.undo(&vault)?;
-                        read_snapshot(&vault, date)
-                    })
-                    .unwrap_or_else(Snapshot::from),
-            )
-        }
+        Command::Undo => emit(
+            resolve()
+                .and_then(|vault| undo_last(&vault))
+                .unwrap_or_else(Snapshot::from),
+        ),
         Command::Week(DayArgs { date, heading }) => {
             let out = match resolve() {
                 Ok(vault) => match parse_date(date) {

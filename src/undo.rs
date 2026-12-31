@@ -123,19 +123,32 @@ impl UndoStore {
         }
     }
 
-    fn secure_parent(dest: &Path) -> Result<(), VaultError> {
+    /// Prepare the directory for the resolved destination. The managed
+    /// env/cache store hardens its directory to 0700; an explicit `at()` path
+    /// may live in a caller-owned shared directory, so only the file itself is
+    /// restricted (0600) and the parent is created if missing.
+    fn prepare_parent(dest: &Path, managed: bool) -> Result<(), VaultError> {
         let Some(parent) = dest.parent() else {
             return Ok(());
         };
         if parent.as_os_str().is_empty() {
             return Ok(());
         }
-        create_private_dir(parent).map_err(|e| {
-            VaultError::Io(format!(
-                "failed to secure undo dir {}: {e}",
-                parent.display()
-            ))
-        })
+        if managed {
+            create_private_dir(parent).map_err(|e| {
+                VaultError::Io(format!(
+                    "failed to secure undo dir {}: {e}",
+                    parent.display()
+                ))
+            })
+        } else {
+            fs::create_dir_all(parent).map_err(|e| {
+                VaultError::Io(format!(
+                    "failed to create undo dir {}: {e}",
+                    parent.display()
+                ))
+            })
+        }
     }
 
     pub fn record_before(
@@ -157,8 +170,9 @@ impl UndoStore {
         date: NaiveDate,
         files: &[(&Path, Option<&str>)],
     ) -> Result<(), VaultError> {
+        let managed = self.dest.is_none();
         let dest = self.dest()?;
-        Self::secure_parent(&dest)?;
+        Self::prepare_parent(&dest, managed)?;
         let record = UndoRecordMulti {
             vault: vault.root().display().to_string(),
             date: date.format("%Y-%m-%d").to_string(),
@@ -340,6 +354,16 @@ mod tests {
         let undo_file = vault.root.join("undo.json");
         record_secret(&vault, &undo_file);
         assert_eq!(mode(&undo_file), 0o600, "undo file should be owner-only");
+    }
+
+    #[test]
+    fn explicit_store_leaves_parent_permissions_alone() {
+        let vault = TestVault::new();
+        fs::set_permissions(&vault.root, fs::Permissions::from_mode(0o755)).unwrap();
+        let undo_file = vault.root.join("undo.json");
+        record_secret(&vault, &undo_file);
+        assert_eq!(mode(&vault.root), 0o755);
+        assert_eq!(mode(&undo_file), 0o600);
     }
 
     #[test]

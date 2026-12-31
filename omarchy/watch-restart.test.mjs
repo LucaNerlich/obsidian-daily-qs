@@ -1,5 +1,5 @@
-// Watch-process exit classification, exercised through the `Model.watchExit`
-// that `omarchy/BarWidget.qml` calls.
+// Watch/action process exit classification, exercised through `Model.watchExit`
+// and `Model.actionExit` as used by `omarchy/BarWidget.qml`.
 //
 // Run: node omarchy/watch-restart.test.mjs
 
@@ -116,10 +116,17 @@ test("BarWidget applies the action exit verdict", () => {
     "root.actionFallbackFailed = exit.fallbackFailed",
     'if (exit.kind === "exhausted")',
     'if (exit.kind === "retry")',
+    "actionProc.retried = true",
+    "actionProc.command = [root.actionBinary].concat(root.pendingActionArgs)",
     "root.viewFailureSeq += 1",
   ]) {
     assert.ok(src.includes(needle), `missing: ${needle}`);
   }
+  assert.match(
+    src,
+    /if \(exit\.kind === "retry"\) \{[\s\S]*?actionProc\.stdinEnabled = true[\s\S]*?actionProc\.running = true/,
+    "the retry branch must reopen stdin before relaunching",
+  );
 });
 
 test("BarWidget arms the restart intent and applies the exit verdict", () => {

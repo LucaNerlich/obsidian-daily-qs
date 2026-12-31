@@ -2,15 +2,16 @@
 
 use std::collections::HashSet;
 use std::fs;
+use std::path::Path;
 
 use chrono::NaiveDate;
 
-use crate::config::{Vault, VaultError};
+use crate::config::{DailyNotesConfig, Vault, VaultError};
 use crate::note::{
     LineEdit, NoteDoc, NoteSession, carry_source, check_line, format_checkbox_lines,
     infer_todo_style, insert_todo_lines, join_body, line_set, open_todo_items, without_lines,
 };
-pub use crate::note::{read_snapshot, read_snapshot_filtered, week_summary_filtered};
+pub use crate::note::{parse_todos, read_snapshot, read_snapshot_filtered, week_summary_filtered};
 use crate::open;
 use crate::status::Snapshot;
 use crate::undo::UndoStore;
@@ -36,9 +37,7 @@ fn prepare_note_for_open(vault: &Vault, date: NaiveDate) -> Result<Snapshot, Vau
     session.read_snapshot(None)
 }
 
-/// Create today's note (and parents) if missing, rolling the previous day's
-/// open todos into it when created. Returns true when created.
-fn ensure_note(
+fn ensure_note_on(
     session: &NoteSession,
     heading: Option<&str>,
     undo: &UndoStore,
@@ -48,6 +47,19 @@ fn ensure_note(
         move_open_from_previous(session.vault(), session.date(), heading, undo)?;
     }
     Ok(created)
+}
+
+/// Create today's note (and parents) if missing, rolling the previous day's
+/// open todos into it when created. Returns true when created.
+pub fn ensure_note(
+    vault: &Vault,
+    config: &DailyNotesConfig,
+    path: &Path,
+    date: NaiveDate,
+    heading: Option<&str>,
+) -> Result<bool, VaultError> {
+    let session = NoteSession::from_parts(vault, config.clone(), path, date);
+    ensure_note_on(&session, heading, &UndoStore::from_env())
 }
 
 /// Append a new open todo. When `under_line` is set, nest one level under
@@ -74,7 +86,7 @@ pub fn add_todo_under(
                 return Err(VaultError::Io("under-line must be >= 1".into()));
             }
             let session = NoteSession::open(vault, date)?;
-            ensure_note(&session, heading, &undo)?;
+            ensure_note_on(&session, heading, &undo)?;
             let content = session.read_content()?;
             let doc = NoteDoc::parse(&content);
             let parent = doc
@@ -115,7 +127,7 @@ fn add_todo_lines(
     heading: Option<&str>,
     undo: &UndoStore,
 ) -> Result<(), VaultError> {
-    ensure_note(session, heading, undo)?;
+    ensure_note_on(session, heading, undo)?;
     let content = session.read_content()?;
     let lines = format_checkbox_lines(items);
     let style = infer_todo_style(session.vault(), session.config(), session.date(), &content);
@@ -496,7 +508,6 @@ fn remove_todos(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::note::parse_todos;
     use crate::test_util::{TestVault, day};
     use std::os::unix::fs::{PermissionsExt, symlink};
     use std::path::PathBuf;
@@ -1099,8 +1110,9 @@ mod tests {
     #[test]
     fn ensure_note_is_noop_when_present() {
         let (vault, date) = vault_with("keep\n");
-        let session = NoteSession::open(&vault, date).unwrap();
-        assert!(!ensure_note(&session, None, &UndoStore::from_env()).unwrap());
+        let note = vault.root.join(TODAY);
+        let config = vault.daily_notes_config().unwrap();
+        assert!(!ensure_note(&vault, &config, &note, date, None).unwrap());
         assert_eq!(vault.read(TODAY), "keep\n");
     }
 

@@ -31,7 +31,6 @@ Panel {
   property var viewState: Model.panelState()
   readonly property int selectedIndex: root.viewState.selectedIndex
   readonly property int editingLine: root.viewState.editingLine
-  readonly property string editingOriginal: root.viewState.editingOriginal
   readonly property int pendingAppendCount: root.viewState.pendingAppendCount
   readonly property bool todoMenuOpen: root.viewState.todoMenuOpen
   readonly property var todoMenuTodo: root.viewState.todoMenuTodo
@@ -137,6 +136,8 @@ Panel {
   }
 
   function switchPanel(direction) {
+    // Panel only exists inside BarWidget; there is no standalone identity.
+    if (!root.hostWidget) return false
     if (root.bar && typeof root.bar.switchPanelFrom === "function")
       return root.bar.switchPanelFrom(root.hostWidget, direction)
     return false

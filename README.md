@@ -192,7 +192,8 @@ ps -eo pid,args | grep obsidian-daily-qs
 ```
 
 shows no `--vault` or `--archive-folder` argument; `omarchy/widget-argv.test.mjs`
-pins the same property against `omarchy/BarWidget.qml` in CI. The one exception
+pins the same property for `Model.launchSpec` and the `BarWidget.qml` launch
+wiring in CI. The one exception
 is saving a *new* vault path from the panel's setup state: that calls
 `omarchy bar set … vaultPath <path>`, and omarchy's settings CLI accepts the
 value only as an argument — it is a brief, user-initiated save with the value

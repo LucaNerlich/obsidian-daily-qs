@@ -345,6 +345,8 @@ test("panel optimistic append selects the new todo and failure disarms it", () =
   assert.equal(appended.selectedIndex, 2);
   const failed = Model.panelReduce(appended, { type: "viewFailed" });
   assert.equal(failed.pendingAppendCount, 0);
+  const armed = Model.panelReduce(Model.panelState(), { type: "appendStarted" });
+  assert.equal(Model.panelReduce(armed, { type: "viewFailed" }).pendingAppendCount, 0);
 });
 
 test("panel date/open/close reset edit and menu state", () => {

@@ -77,9 +77,13 @@ test("launchSpec keeps private fields in stdin and never in argv", () => {
 
 test("every backend launch enables stdin, writes the payload and closes it", () => {
   assert.equal(
-    (barSrc.match(/Model\.launchSpec\(/g) || []).length,
+    (barSrc.match(/root\.backendLaunch\(/g) || []).length,
     3,
-    "action, week and watch launches must all build specs through Model.launchSpec",
+    "action, week and watch launches must all build specs through root.backendLaunch",
+  );
+  assert.ok(
+    barSrc.includes("Model.launchSpec(args, fields, root.launchSettings())"),
+    "backendLaunch must always pass the vault/archive launch settings",
   );
   assert.equal(
     (barSrc.match(/"--stdin"/g) || []).length,

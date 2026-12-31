@@ -109,6 +109,10 @@ BarWidget {
     return { vault: root.vaultPath, archiveFolder: root.archiveFolder }
   }
 
+  function backendLaunch(args, fields) {
+    return Model.launchSpec(args, fields, root.launchSettings())
+  }
+
   function headingArgs() {
     return root.todoHeading !== "" ? ["--heading", root.todoHeading] : []
   }
@@ -191,7 +195,7 @@ BarWidget {
       root.actionQueue.push({ args: args, fields: fields })
       return
     }
-    var spec = Model.launchSpec(args, fields, root.launchSettings())
+    var spec = root.backendLaunch(args, fields)
     root.pendingActionArgs = spec.args
     root.pendingActionStdin = spec.stdin
     actionProc.retried = false
@@ -219,8 +223,7 @@ BarWidget {
   function refreshWeek() {
     var d = root.viewDate || Model.todayIso()
     // Same heading filter as the day view, so the strip agrees with the panel.
-    var spec = Model.launchSpec(
-      ["week", "--date", d].concat(root.headingArgs()), null, root.launchSettings())
+    var spec = root.backendLaunch(["week", "--date", d].concat(root.headingArgs()), null)
     root.pendingWeekStdin = spec.stdin
     weekProc.stdinEnabled = true
     weekProc.command = [root.actionBinary].concat(spec.args)
@@ -454,8 +457,7 @@ BarWidget {
     onTriggered: {
       if (root.watchBinaryExhausted) return
       if (root.watchBinary === "") return
-      var spec = Model.launchSpec(
-        ["watch"].concat(root.headingArgs()), null, root.launchSettings())
+      var spec = root.backendLaunch(["watch"].concat(root.headingArgs()), null)
       root.pendingWatchStdin = spec.stdin
       watchProc.stdinEnabled = true
       watchProc.command = [root.watchBinary].concat(spec.args)
