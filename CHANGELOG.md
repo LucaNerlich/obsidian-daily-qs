@@ -5,6 +5,28 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.14.0] - 2026-12-31
+
+### Changed
+
+- Panel and bar UI redesigned on a shared 4/8pt token scale: consistent
+  spacing, typography and icon sizes, explicit `Sort:` and `Today` controls,
+  clearer week strip, setup and empty states, hover/focus/error feedback,
+  restored search shortcut hint, and a compact open-items indicator for the
+  vertical bar.
+
+### Fixed
+
+- The add button is disabled while the input is empty instead of silently
+  doing nothing; the delete action reserves a fixed slot so todo text no
+  longer reflows; `Today` keeps a fixed slot so day navigation arrows do not
+  move.
+- The Hide-done checkbox shows hover and keyboard-focus feedback, vault
+  errors use the urgent color, and the search field documents the `/`
+  shortcut.
+- Bar padding no longer double-scales under non-default UI scales, and
+  hairlines remain visible when a theme sets a zero border width.
+
 ## [1.13.2] - 2026-12-31
 
 ### Changed
