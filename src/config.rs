@@ -216,7 +216,7 @@ impl Vault {
             push_safe_component(&mut path, part)?;
         }
         with_md_suffix(&mut path);
-        ensure_under_root(&self.root, &path)?;
+        crate::vault_io::ensure_under_root(&self.root, &path)?;
         Ok(path)
     }
 
@@ -265,32 +265,6 @@ fn push_safe_component(path: &mut PathBuf, part: &str) -> Result<(), VaultError>
         )));
     }
     path.push(part);
-    Ok(())
-}
-
-fn ensure_under_root(root: &Path, path: &Path) -> Result<(), VaultError> {
-    // Construction-time guard: paths are built from the vault root with `..`
-    // rejected, so a component-wise prefix check must hold. For paths that
-    // already exist this also resolves symlinks (including a symlinked root
-    // or daily-notes folder) and verifies the real location, so reads cannot
-    // be redirected outside the vault. Write paths re-verify the resolved
-    // target at the filesystem operation in `todos.rs`, where it is
-    // race-free.
-    if !path.starts_with(root) {
-        return Err(VaultError::Io(format!(
-            "resolved path escapes vault root: {}",
-            path.display()
-        )));
-    }
-    if let (Ok(real), Ok(real_root)) = (path.canonicalize(), root.canonicalize())
-        && !real.starts_with(&real_root)
-    {
-        return Err(VaultError::Io(format!(
-            "resolved path escapes vault root: {} resolves to {}",
-            path.display(),
-            real.display()
-        )));
-    }
     Ok(())
 }
 

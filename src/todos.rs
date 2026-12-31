@@ -1,255 +1,334 @@
-//! Parse and mutate markdown checkbox todos in a daily note.
+//! Mutate markdown checkbox todos in a daily note.
 
+use std::collections::HashSet;
 use std::fs;
-use std::io::Write;
-use std::path::{Path, PathBuf};
-use std::sync::LazyLock;
 
 use chrono::NaiveDate;
-use regex::Regex;
 
-use crate::config::{DailyNotesConfig, Vault, VaultError};
+use crate::config::{Vault, VaultError};
+use crate::note::{
+    LineEdit, NoteDoc, NoteSession, carry_source, check_line, format_checkbox_lines,
+    infer_todo_style, insert_todo_lines, join_body, line_set, open_todo_items, without_lines,
+};
+pub use crate::note::{read_snapshot, read_snapshot_filtered, week_summary_filtered};
 use crate::open;
-use crate::status::{Snapshot, TodoItem};
+use crate::status::Snapshot;
+use crate::undo::UndoStore;
+use crate::vault_io::write_atomic;
 
-// Compiled once per process; parsing runs on every poll of the bar widget.
-
-static CHECKBOX_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^(\s*)([-*+])\s+\[([ xX])\](\s+)(.*)$").expect("checkbox regex"));
-
-static TASKS_HEADING_RE: LazyLock<Regex> = LazyLock::new(|| {
-    // Accept both "Tasks" and "Todos" headings (case-insensitive).
-    Regex::new(r"(?i)^#{1,6}\s+(tasks|todos)\s*$").expect("tasks heading regex")
-});
-
-/// Matcher for markdown ATX headings (up to 3 leading spaces, optional closing
-/// hashes). Shared by the heading filter and the insert path so both agree on
-/// which lines delimit a section.
-static ANY_HEADING_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"^ {0,3}(#{1,6})[ \t]+(.*?)(?:[ \t]+#+)?[ \t]*$").expect("heading regex")
-});
-
-#[derive(Default)]
-struct FenceScanner {
-    open: Option<(u8, usize)>,
+/// Open the daily note in Obsidian via `xdg-open`.
+pub fn open_in_obsidian(vault: &Vault, date: NaiveDate) -> Result<Snapshot, VaultError> {
+    let snap = prepare_note_for_open(vault, date)?;
+    let uri = snap
+        .obsidian_uri
+        .clone()
+        .ok_or_else(|| VaultError::Io("missing obsidian URI".into()))?;
+    open::launch(&uri)?;
+    Ok(snap)
 }
 
-impl FenceScanner {
-    /// Returns `true` for an opening/closing fence or a line inside one.
-    fn is_fenced(&mut self, line: &str) -> bool {
-        let bytes = line.as_bytes();
-        let indent = bytes.iter().take_while(|&&byte| byte == b' ').count();
-        if indent > 3 {
-            return self.open.is_some();
-        }
+/// Create a missing note from the configured daily-note template before it is
+/// opened. This deliberately skips carry-over: opening a future date must not
+/// move unfinished todos out of the previous day.
+fn prepare_note_for_open(vault: &Vault, date: NaiveDate) -> Result<Snapshot, VaultError> {
+    let session = NoteSession::open(vault, date)?;
+    session.ensure_exists()?;
+    session.read_snapshot(None)
+}
 
-        let Some(&marker) = bytes.get(indent) else {
-            return self.open.is_some();
-        };
-        if marker != b'`' && marker != b'~' {
-            return self.open.is_some();
-        }
-        let length = bytes[indent..]
-            .iter()
-            .take_while(|&&byte| byte == marker)
-            .count();
+/// Create today's note (and parents) if missing, rolling the previous day's
+/// open todos into it when created. Returns true when created.
+fn ensure_note(
+    session: &NoteSession,
+    heading: Option<&str>,
+    undo: &UndoStore,
+) -> Result<bool, VaultError> {
+    let created = session.ensure_exists()?;
+    if created {
+        move_open_from_previous(session.vault(), session.date(), heading, undo)?;
+    }
+    Ok(created)
+}
 
-        if let Some((open_marker, open_length)) = self.open {
-            if marker == open_marker
-                && length >= open_length
-                && bytes[indent + length..].iter().all(u8::is_ascii_whitespace)
-            {
-                self.open = None;
+/// Append a new open todo. When `under_line` is set, nest one level under
+/// that todo and insert immediately after it (the `heading` is ignored in
+/// that case). Otherwise the todo is inserted under `heading` when it names
+/// an existing markdown section, falling back to the default placement.
+pub fn add_todo_under(
+    vault: &Vault,
+    date: NaiveDate,
+    text: &str,
+    under_line: Option<usize>,
+    heading: Option<&str>,
+) -> Result<Snapshot, VaultError> {
+    let text = todo_text(text)?;
+    let undo = UndoStore::from_env();
+    match under_line {
+        None => {
+            let session = NoteSession::open(vault, date)?;
+            add_todo_lines(&session, &[(0, false, text.to_string())], heading, &undo)?;
+            session.read_snapshot(None)
+        }
+        Some(parent_line) => {
+            if parent_line == 0 {
+                return Err(VaultError::Io("under-line must be >= 1".into()));
             }
-            return true;
+            let session = NoteSession::open(vault, date)?;
+            ensure_note(&session, heading, &undo)?;
+            let content = session.read_content()?;
+            let doc = NoteDoc::parse(&content);
+            let parent = doc
+                .todos()
+                .iter()
+                .find(|t| t.line == parent_line)
+                .ok_or_else(|| VaultError::Io(format!("under-line {parent_line} is not a todo")))?;
+            let depth = parent.depth + 1;
+            let insert_at = parent_line; // insert after this 1-based line
+            let new_line = format!("{}- [ ] {}", "  ".repeat(depth), text);
+            let mut lines: Vec<String> = content.lines().map(|s| s.to_string()).collect();
+            lines.insert(insert_at, new_line);
+            let next = join_body(&content, &lines);
+            session.write_with_undo(&undo, &content, &next)?;
+            session.read_snapshot(None)
         }
-
-        if length < 3 || (marker == b'`' && bytes[indent + length..].contains(&b'`')) {
-            return false;
-        }
-        self.open = Some((marker, length));
-        true
     }
 }
 
-/// Lines that are a fence marker or sit inside a fenced code block.
-///
-/// A checkbox-looking line in a code sample is not a todo. The read path, the
-/// heading filter and the insert placement all consult this mask so they agree
-/// on where the note's real todos are; otherwise the widget lists code lines,
-/// counts them, and writes new todos inside the fence.
-fn fence_mask(lines: &[&str]) -> Vec<bool> {
-    let mut scanner = FenceScanner::default();
-    lines.iter().map(|line| scanner.is_fenced(line)).collect()
-}
-
-/// Count indentation levels of a checkbox prefix: every tab is one level,
-/// every two spaces one level (matches Obsidian's list indentation).
-fn indent_level(indent: &str) -> usize {
-    let tabs = indent.chars().filter(|c| *c == '\t').count();
-    let spaces = indent.chars().filter(|c| *c == ' ').count();
-    tabs + spaces / 2
-}
-
-/// Parse all checkbox todos from note body. Line numbers are 1-based.
-///
-/// Nested list items are normalized: each todo's `depth` is at most one level
-/// deeper than the previous todo's, and `parent_line` points to the nearest
-/// preceding todo at a shallower depth. An indented first todo has no parent
-/// and is treated as top-level.
-pub fn parse_todos(content: &str) -> Vec<TodoItem> {
-    let lines: Vec<&str> = content.lines().collect();
-    let fenced = fence_mask(&lines);
-    let mut todos = Vec::new();
-    // Line numbers of open ancestors, indexed by depth (stack[d] has depth d).
-    let mut stack: Vec<usize> = Vec::new();
-    let mut last_depth = 0usize;
-    for (idx, line) in lines.iter().enumerate() {
-        if fenced[idx] {
-            continue;
-        }
-        let Some(caps) = CHECKBOX_RE.captures(line) else {
-            continue;
-        };
-        let line_no = idx + 1;
-        let checked = !caps[3].eq(" ");
-        let text = caps[5].to_string();
-        let raw = indent_level(&caps[1]);
-        let depth = if stack.is_empty() {
-            0
-        } else {
-            raw.min(last_depth + 1)
-        };
-        while stack.len() > depth {
-            stack.pop();
-        }
-        let parent_line = stack.last().copied();
-        stack.push(line_no);
-        last_depth = depth;
-        todos.push(TodoItem {
-            line: line_no,
-            checked,
-            text,
-            depth,
-            parent_line,
-        });
+fn todo_text(text: &str) -> Result<&str, VaultError> {
+    let text = text.trim();
+    if text.is_empty() {
+        return Err(VaultError::Io("todo text is empty".into()));
     }
-    todos
+    if text.contains('\n') || text.contains('\r') {
+        return Err(VaultError::Io("todo text must be a single line".into()));
+    }
+    Ok(text)
 }
 
-pub fn read_snapshot(vault: &Vault, date: NaiveDate) -> Result<Snapshot, VaultError> {
-    read_snapshot_filtered(vault, date, None)
+/// Append the given `(depth, checked, text)` todos as indented checkbox lines.
+/// Depths are clamped so each line nests at most one level deeper than the
+/// previous inserted line. When `heading` names an existing markdown section,
+/// items are inserted there; otherwise the default placement applies.
+fn add_todo_lines(
+    session: &NoteSession,
+    items: &[(usize, bool, String)],
+    heading: Option<&str>,
+    undo: &UndoStore,
+) -> Result<(), VaultError> {
+    ensure_note(session, heading, undo)?;
+    let content = session.read_content()?;
+    let lines = format_checkbox_lines(items);
+    let style = infer_todo_style(session.vault(), session.config(), session.date(), &content);
+    let next = insert_todo_lines(&content, &lines, style, heading);
+    session.write_with_undo(undo, &content, &next)
 }
 
-fn read_note(path: &Path) -> Result<String, VaultError> {
-    fs::read_to_string(path)
-        .map_err(|e| VaultError::Io(format!("failed to read {}: {e}", path.display())))
+/// Toggle the checkbox on the given 1-based line.
+pub fn toggle_todo(
+    vault: &Vault,
+    date: NaiveDate,
+    line: usize,
+    expect_text: Option<&str>,
+) -> Result<Snapshot, VaultError> {
+    let session = NoteSession::open(vault, date)?;
+    session.edit_line(&UndoStore::from_env(), line, expect_text, LineEdit::Toggle)
 }
 
-/// Like [`read_snapshot`], but when `heading` is set only todos under a
-/// matching markdown heading (until the next same-or-higher heading) are
-/// included.
-pub fn read_snapshot_filtered(
+pub fn edit_todo(
+    vault: &Vault,
+    date: NaiveDate,
+    line: usize,
+    expect_text: Option<&str>,
+    new_text: &str,
+) -> Result<Snapshot, VaultError> {
+    check_line(line)?;
+    let new_text = todo_text(new_text)?;
+    let session = NoteSession::open(vault, date)?;
+    session.edit_line(
+        &UndoStore::from_env(),
+        line,
+        expect_text,
+        LineEdit::Edit {
+            new_text: new_text.to_string(),
+        },
+    )
+}
+
+pub fn delete_todo(
+    vault: &Vault,
+    date: NaiveDate,
+    line: usize,
+    expect_text: Option<&str>,
+    with_children: bool,
+) -> Result<Snapshot, VaultError> {
+    let session = NoteSession::open(vault, date)?;
+    session.edit_line(
+        &UndoStore::from_env(),
+        line,
+        expect_text,
+        LineEdit::Delete { with_children },
+    )
+}
+
+/// Move a todo (and nested children) to the next calendar day.
+///
+/// Creates that note from the daily-note template when missing, without
+/// rolling over the rest of the source day's open todos. A single `undo`
+/// restores both notes (a tomorrow note created by the defer is deleted
+/// again); if the source write fails after the destination append, the
+/// destination is rolled back so the item is never duplicated.
+///
+/// When `heading` names a markdown section in the destination note, the item
+/// is inserted there; otherwise the default placement applies.
+pub fn defer_todo(
+    vault: &Vault,
+    date: NaiveDate,
+    line: usize,
+    expect_text: Option<&str>,
+    with_children: bool,
+    heading: Option<&str>,
+) -> Result<Snapshot, VaultError> {
+    defer_todo_with(
+        vault,
+        date,
+        line,
+        expect_text,
+        with_children,
+        heading,
+        &UndoStore::from_env(),
+    )
+}
+
+/// Like [`defer_todo`] but records undo through the given store (tests pass an
+/// explicit-file store so parallel threads never share the global undo file).
+pub(crate) fn defer_todo_with(
+    vault: &Vault,
+    date: NaiveDate,
+    line: usize,
+    expect_text: Option<&str>,
+    with_children: bool,
+    heading: Option<&str>,
+    undo: &UndoStore,
+) -> Result<Snapshot, VaultError> {
+    check_line(line)?;
+    let next_date = date
+        .checked_add_days(chrono::Days::new(1))
+        .ok_or_else(|| VaultError::Io("date overflow".into()))?;
+    let session = NoteSession::open(vault, date)?;
+    if !session.exists() {
+        return Err(VaultError::Io(format!(
+            "daily note does not exist: {}",
+            session.path().display()
+        )));
+    }
+    let content = session.read_content()?;
+    let doc = NoteDoc::parse(&content);
+    doc.expect_line_text(line, expect_text)?;
+    let subtree = doc.subtree(line, with_children)?;
+    let drop = line_set(&subtree);
+    let mut moving: Vec<(usize, bool, String)> = subtree
+        .into_iter()
+        .map(|t| (t.depth, t.checked, t.text))
+        .collect();
+    let base_depth = moving[0].0;
+    for item in &mut moving {
+        item.0 = item.0.saturating_sub(base_depth);
+    }
+
+    let dest = session.with_date(next_date)?;
+    if dest.path() == session.path() {
+        return Err(VaultError::Io("cannot defer onto the same note".into()));
+    }
+    let dest_existed = dest.exists();
+    let dest_before: Option<String> = if dest_existed {
+        Some(dest.read_content()?)
+    } else {
+        None
+    };
+
+    // Record both `before` states before mutating anything, so one undo
+    // restores both notes. The destination write below is plain atomic
+    // (no second undo record to clobber this one) and the source write is
+    // too — both are covered here.
+    undo.record_before_multi(
+        vault,
+        date,
+        &[
+            (session.path(), Some(content.as_str())),
+            (dest.path(), dest_before.as_deref()),
+        ],
+    )?;
+
+    // Create the destination from the template when missing (no carry-over:
+    // deferring one todo must not pull the rest of today's list along).
+    if let Err(e) = dest.ensure_exists() {
+        undo.discard();
+        return Err(e);
+    }
+    let dest_content = dest.read_content()?;
+    let dest_next = insert_todo_lines(
+        &dest_content,
+        &format_checkbox_lines(&moving),
+        infer_todo_style(vault, dest.config(), next_date, &dest_content),
+        heading,
+    );
+    if let Err(e) = write_atomic(vault.root(), dest.path(), &dest_next) {
+        if !dest_existed {
+            let _ = fs::remove_file(dest.path());
+        }
+        undo.discard();
+        return Err(e);
+    }
+
+    let next = without_lines(&content, &drop);
+    if let Err(e) = write_atomic(vault.root(), session.path(), &next) {
+        // Roll the destination back so a failed defer never duplicates.
+        match dest_before {
+            Some(before) => {
+                let _ = write_atomic(vault.root(), dest.path(), &before);
+            }
+            None => {
+                let _ = fs::remove_file(dest.path());
+            }
+        }
+        undo.discard();
+        return Err(e);
+    }
+    session.read_snapshot(None)
+}
+
+pub fn set_indent(
+    vault: &Vault,
+    date: NaiveDate,
+    line: usize,
+    expect_text: Option<&str>,
+    delta: i32,
+) -> Result<Snapshot, VaultError> {
+    check_line(line)?;
+    if delta == 0 {
+        return read_snapshot(vault, date);
+    }
+    let session = NoteSession::open(vault, date)?;
+    session.edit_line(
+        &UndoStore::from_env(),
+        line,
+        expect_text,
+        LineEdit::Indent(delta),
+    )
+}
+
+/// Roll the most recent previous daily note's open todos into `date`
+/// (usually today): they are moved, so the source note keeps only its done
+/// todos. When `heading` is set, carried items are inserted under that
+/// markdown heading.
+pub fn carry_over(
     vault: &Vault,
     date: NaiveDate,
     heading: Option<&str>,
 ) -> Result<Snapshot, VaultError> {
-    let config = vault.daily_notes_config()?;
-    let path = vault.resolved_note_path(&config, date)?;
-    let date_str = date.format("%Y-%m-%d").to_string();
-    let path_str = path.display().to_string();
-    let todos = if path.exists() {
-        let content = read_note(&path)?;
-        let all = parse_todos(&content);
-        filter_todos_by_heading(&content, all, heading)
-    } else {
-        Vec::new()
-    };
-    let exists = path.exists();
-    let mut snap = Snapshot::ok(date_str, path_str, exists, todos);
-    enrich_snapshot(vault, date, &path, &config, &mut snap)?;
-    Ok(snap)
-}
-
-fn filter_todos_by_heading(
-    content: &str,
-    todos: Vec<TodoItem>,
-    heading: Option<&str>,
-) -> Vec<TodoItem> {
-    let Some(want) = heading.map(str::trim).filter(|s| !s.is_empty()) else {
-        return todos;
-    };
-    let want_l = want.to_lowercase();
-    let lines: Vec<&str> = content.lines().collect();
-    let fenced = fence_mask(&lines);
-    let ranges: Vec<(usize, usize)> = (0..lines.len())
-        .filter(|&i| !fenced[i] && heading_is(lines[i], &want_l))
-        .filter_map(|i| section_range_from(&lines, &fenced, i))
-        .collect();
-    todos
-        .into_iter()
-        .filter(|t| ranges.iter().any(|&(a, b)| (a..b).contains(&(t.line - 1))))
-        .collect()
-}
-
-fn enrich_snapshot(
-    vault: &Vault,
-    date: NaiveDate,
-    path: &Path,
-    config: &DailyNotesConfig,
-    snap: &mut Snapshot,
-) -> Result<(), VaultError> {
-    snap.obsidian_uri = Some(open::open_uri(vault.root(), path));
-    let today = chrono::Local::now().date_naive();
-    snap.is_today = Some(date == today);
-    snap.carry_over_count = Some(carry_source(vault, config, date)?.map_or(0, |(_, count)| count));
-    if let Some(name) = config.template.clone() {
-        snap.template_name = Some(name);
-        let has_template = vault.template_path(config).is_some_and(|p| p.exists());
-        snap.created_from_template = Some(has_template && path.exists());
-    }
-    Ok(())
-}
-
-/// How far back carry-over looks for the most recent previous daily note with
-/// open todos. Covers weekend/vacation gaps without scanning forever; each
-/// candidate is one small file read.
-const CARRY_OVER_LOOKBACK_DAYS: u64 = 30;
-
-/// Open count of the most recent previous day before `date` that still holds
-/// open todos (the "last found" daily note), or `None` when no such note
-/// exists in the lookback window.
-fn carry_source(
-    vault: &Vault,
-    config: &DailyNotesConfig,
-    date: NaiveDate,
-) -> Result<Option<(NaiveDate, usize)>, VaultError> {
-    for offset in 1..=CARRY_OVER_LOOKBACK_DAYS {
-        let Some(prev) = date.checked_sub_days(chrono::Days::new(offset)) else {
-            break;
-        };
-        let count = open_todo_items(vault, config, prev)?.len();
-        if count > 0 {
-            return Ok(Some((prev, count)));
-        }
-    }
-    Ok(None)
-}
-
-fn open_todo_items(
-    vault: &Vault,
-    config: &DailyNotesConfig,
-    date: NaiveDate,
-) -> Result<Vec<TodoItem>, VaultError> {
-    let path = vault.resolved_note_path(config, date)?;
-    if !path.exists() {
-        return Ok(Vec::new());
-    }
-    let content = read_note(&path)?;
-    Ok(parse_todos(&content)
-        .into_iter()
-        .filter(|t| !t.checked)
-        .collect())
+    let undo = UndoStore::from_env();
+    move_open_from_previous(vault, date, heading, &undo)?;
+    read_snapshot(vault, date)
 }
 
 /// Move still-open todos from the most recent previous daily note with open
@@ -271,12 +350,13 @@ fn move_open_from_previous(
     vault: &Vault,
     date: NaiveDate,
     heading: Option<&str>,
+    undo: &UndoStore,
 ) -> Result<usize, VaultError> {
     // Create the target note up front without rolling over, so add_todo_lines
     // cannot re-enter this function and append every carried todo twice.
-    let config = vault.daily_notes_config()?;
-    let path = vault.resolved_note_path(&config, date)?;
-    create_note_if_missing(vault, &config, &path, date)?;
+    let session = NoteSession::open(vault, date)?;
+    let config = session.config().clone();
+    session.ensure_exists()?;
     let Some((prev, _)) = carry_source(vault, &config, date)? else {
         return Ok(0);
     };
@@ -284,7 +364,7 @@ fn move_open_from_previous(
     if items.is_empty() {
         return Ok(0);
     }
-    let existing: std::collections::HashSet<String> = {
+    let existing: HashSet<String> = {
         let snap = read_snapshot(vault, date)?;
         snap.todos
             .unwrap_or_default()
@@ -302,26 +382,27 @@ fn move_open_from_previous(
     // Read both notes' pre-mutation contents before touching anything: a read
     // failure must leave the vault untouched, and the undo record needs both
     // bodies to restore them together.
-    let prev_path = vault.resolved_note_path(&config, prev)?;
-    let prev_before = read_note(&prev_path)?;
-    let target_before = read_note(&path)?;
+    let prev_session = session.with_date(prev)?;
+    let prev_path = prev_session.path().to_path_buf();
+    let prev_before = prev_session.read_content()?;
+    let target_before = session.read_content()?;
 
     if !to_move.is_empty()
-        && let Err(e) = add_todo_lines(vault, date, &to_move, heading)
+        && let Err(e) = add_todo_lines(&session, &to_move, heading, undo)
     {
         // The append is atomic, so nothing changed and there is nothing to undo.
-        crate::undo::discard();
+        undo.discard();
         return Err(e);
     }
     // Record both notes *before* the source is touched, so one undo restores
     // the pair. The record is deliberately kept if the removal below fails:
     // the vault is then half-moved and undo is the repair.
-    crate::undo::record_before_multi(
+    undo.record_before_multi(
         vault,
         date,
         &[
             (&prev_path, Some(prev_before.as_str())),
-            (&path, Some(target_before.as_str())),
+            (session.path(), Some(target_before.as_str())),
         ],
     )?;
     // Reconcile against the target's current open todos instead of only the
@@ -379,19 +460,20 @@ fn remove_todos(
     date: NaiveDate,
     budget: &std::collections::HashMap<String, usize>,
 ) -> Result<(), VaultError> {
-    let config = vault.daily_notes_config()?;
-    let path = vault.resolved_note_path(&config, date)?;
-    if !path.exists() {
+    let session = NoteSession::open(vault, date)?;
+    if !session.exists() {
         return Ok(());
     }
-    let content = read_note(&path)?;
+    let content = session.read_content()?;
+    let doc = NoteDoc::parse(&content);
     let mut remaining = budget.clone();
     // Walk the candidates from the last line to the first, so the budget is
     // spent on the deepest lines: when two lines share both text and nesting,
     // the outermost one survives with its children instead of the child being
     // left orphaned (or re-parented under an unrelated checked item).
-    let drop: std::collections::HashSet<usize> = parse_todos(&content)
-        .into_iter()
+    let drop: HashSet<usize> = doc
+        .todos()
+        .iter()
         .rev()
         .filter(|t| !t.checked)
         .filter(|t| match remaining.get_mut(&t.text) {
@@ -407,1002 +489,15 @@ fn remove_todos(
         return Ok(());
     }
     let next = without_lines(&content, &drop);
-    write_atomic(vault.root(), &path, &next)
+    write_atomic(vault.root(), session.path(), &next)
 }
-
-/// Roll the most recent previous daily note's open todos into `date`
-/// (usually today): they are moved, so the source note keeps only its done
-/// todos. When `heading` is set, carried items are inserted under that
-/// markdown heading.
-pub fn carry_over(
-    vault: &Vault,
-    date: NaiveDate,
-    heading: Option<&str>,
-) -> Result<Snapshot, VaultError> {
-    move_open_from_previous(vault, date, heading)?;
-    read_snapshot(vault, date)
-}
-
-/// Open the daily note in Obsidian via `xdg-open`.
-pub fn open_in_obsidian(vault: &Vault, date: NaiveDate) -> Result<Snapshot, VaultError> {
-    let snap = prepare_note_for_open(vault, date)?;
-    let uri = snap
-        .obsidian_uri
-        .clone()
-        .ok_or_else(|| VaultError::Io("missing obsidian URI".into()))?;
-    open::launch(&uri)?;
-    Ok(snap)
-}
-
-/// Create a missing note from the configured daily-note template before it is
-/// opened. This deliberately skips carry-over: opening a future date must not
-/// move unfinished todos out of the previous day.
-fn prepare_note_for_open(vault: &Vault, date: NaiveDate) -> Result<Snapshot, VaultError> {
-    let config = vault.daily_notes_config()?;
-    let path = vault.resolved_note_path(&config, date)?;
-    create_note_if_missing(vault, &config, &path, date)?;
-    read_snapshot(vault, date)
-}
-
-/// Create the note (and parents) if missing, without rolling over. Returns
-/// true when created.
-fn create_note_if_missing(
-    vault: &Vault,
-    config: &DailyNotesConfig,
-    path: &Path,
-    date: NaiveDate,
-) -> Result<bool, VaultError> {
-    if path.exists() {
-        return Ok(false);
-    }
-    if let Some(parent) = path.parent() {
-        create_dir_all_in_vault(vault.root(), parent)?;
-    }
-    let body = load_template_body(vault, config, date);
-    write_atomic(vault.root(), path, &body)?;
-    Ok(true)
-}
-
-/// Create today's note (and parents) if missing. Returns true when created.
-///
-/// When the note is created, the most recent previous daily note's open todos
-/// are rolled over into it under `heading` (same placement as
-/// `add`/`carry-over`).
-pub fn ensure_note(
-    vault: &Vault,
-    config: &DailyNotesConfig,
-    path: &Path,
-    date: NaiveDate,
-    heading: Option<&str>,
-) -> Result<bool, VaultError> {
-    let created = create_note_if_missing(vault, config, path, date)?;
-    // Plain note creation carries no rollover, so this cannot re-enter itself.
-    if created {
-        move_open_from_previous(vault, date, heading)?;
-    }
-    Ok(created)
-}
-
-fn load_template_body(vault: &Vault, config: &DailyNotesConfig, date: NaiveDate) -> String {
-    if let Some(template_path) = vault.template_path(config)
-        && let Ok(raw) = fs::read_to_string(&template_path)
-    {
-        return expand_template(&raw, date);
-    }
-    format!("# {}\n", date.format("%Y-%m-%d"))
-}
-
-fn expand_template(raw: &str, date: NaiveDate) -> String {
-    // Minimal Obsidian template tokens used in daily note templates.
-    raw.replace("{{date}}", &date.format("%Y-%m-%d").to_string())
-        .replace("{{date:YYYY-MM-DD}}", &date.format("%Y-%m-%d").to_string())
-        .replace("{{time}}", "")
-}
-
-/// Append a new open todo. When `under_line` is set, nest one level under
-/// that todo and insert immediately after it (the `heading` is ignored in
-/// that case). Otherwise the todo is inserted under `heading` when it names
-/// an existing markdown section, falling back to the default placement.
-pub fn add_todo_under(
-    vault: &Vault,
-    date: NaiveDate,
-    text: &str,
-    under_line: Option<usize>,
-    heading: Option<&str>,
-) -> Result<Snapshot, VaultError> {
-    let text = todo_text(text)?;
-    match under_line {
-        None => {
-            add_todo_lines(vault, date, &[(0, false, text.to_string())], heading)?;
-        }
-        Some(parent_line) => {
-            if parent_line == 0 {
-                return Err(VaultError::Io("under-line must be >= 1".into()));
-            }
-            let config = vault.daily_notes_config()?;
-            let path = vault.resolved_note_path(&config, date)?;
-            ensure_note(vault, &config, &path, date, heading)?;
-            let content = read_note(&path)?;
-            let todos = parse_todos(&content);
-            let parent = todos
-                .iter()
-                .find(|t| t.line == parent_line)
-                .ok_or_else(|| VaultError::Io(format!("under-line {parent_line} is not a todo")))?;
-            let depth = parent.depth + 1;
-            let insert_at = parent_line; // insert after this 1-based line
-            let new_line = format!("{}- [ ] {}", "  ".repeat(depth), text);
-            let mut lines: Vec<String> = content.lines().map(|s| s.to_string()).collect();
-            lines.insert(insert_at, new_line);
-            let next = join_body(&content, &lines);
-            write_atomic_with_undo(vault, date, &path, &content, &next)?;
-        }
-    }
-    read_snapshot(vault, date)
-}
-
-fn todo_text(text: &str) -> Result<&str, VaultError> {
-    let text = text.trim();
-    if text.is_empty() {
-        return Err(VaultError::Io("todo text is empty".into()));
-    }
-    if text.contains('\n') || text.contains('\r') {
-        return Err(VaultError::Io("todo text must be a single line".into()));
-    }
-    Ok(text)
-}
-
-/// How checkbox lists are laid out in this vault's recent daily notes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct TodoStyle {
-    /// No blank line between sibling todos.
-    compact: bool,
-    /// One blank line between a heading and the first todo.
-    blank_after_heading: bool,
-}
-
-const DEFAULT_TODO_STYLE: TodoStyle = TodoStyle {
-    compact: true,
-    blank_after_heading: true,
-};
-
-/// Look back this many calendar days when the current note has no list yet.
-const TODO_STYLE_LOOKBACK_DAYS: u64 = 14;
-
-/// Append the given `(depth, checked, text)` todos as indented checkbox lines.
-/// Depths are clamped so each line nests at most one level deeper than the
-/// previous inserted line. When `heading` names an existing markdown section,
-/// items are inserted there; otherwise the default placement applies.
-fn add_todo_lines(
-    vault: &Vault,
-    date: NaiveDate,
-    items: &[(usize, bool, String)],
-    heading: Option<&str>,
-) -> Result<(), VaultError> {
-    let config = vault.daily_notes_config()?;
-    // Resolve first so archived notes are edited in place instead of
-    // spawning a live duplicate when the live path is missing.
-    let path = vault.resolved_note_path(&config, date)?;
-    ensure_note(vault, &config, &path, date, heading)?;
-    let content = read_note(&path)?;
-    let lines = format_checkbox_lines(items);
-    let style = infer_todo_style(vault, &config, date, &content);
-    let next = insert_todo_lines(&content, &lines, style, heading);
-    write_atomic_with_undo(vault, date, &path, &content, &next)
-}
-
-fn format_checkbox_lines(items: &[(usize, bool, String)]) -> Vec<String> {
-    let mut prev_depth: Option<usize> = None;
-    items
-        .iter()
-        .map(|(depth, checked, text)| {
-            let d = match prev_depth {
-                None => 0,
-                Some(p) => (*depth).min(p + 1),
-            };
-            prev_depth = Some(d);
-            let mark = if *checked { "x" } else { " " };
-            format!("{}- [{mark}] {text}", "  ".repeat(d))
-        })
-        .collect()
-}
-
-fn expect_line_text(
-    content: &str,
-    line: usize,
-    expect_text: Option<&str>,
-) -> Result<(), VaultError> {
-    let Some(expected) = expect_text.map(str::trim).filter(|t| !t.is_empty()) else {
-        return Ok(());
-    };
-    let at_line = parse_todos(content)
-        .into_iter()
-        .find(|t| t.line == line)
-        .map(|t| t.text);
-    match at_line {
-        Some(actual) if actual.trim() == expected => Ok(()),
-        Some(actual) => Err(VaultError::Io(format!(
-            "stale view: line {line} now holds {:?} instead of {:?}; refetch and retry",
-            actual.trim(),
-            expected
-        ))),
-        None => Err(VaultError::Io(format!(
-            "stale view: line {line} is no longer a todo; refetch and retry"
-        ))),
-    }
-}
-
-fn check_line(line: usize) -> Result<(), VaultError> {
-    if line == 0 {
-        return Err(VaultError::Io("line must be >= 1".into()));
-    }
-    Ok(())
-}
-
-/// Load `date`'s existing note for a mutation of `line`.
-fn load_for_line(
-    vault: &Vault,
-    date: NaiveDate,
-    line: usize,
-    expect_text: Option<&str>,
-) -> Result<(DailyNotesConfig, PathBuf, String), VaultError> {
-    check_line(line)?;
-    let config = vault.daily_notes_config()?;
-    let path = vault.resolved_note_path(&config, date)?;
-    if !path.exists() {
-        return Err(VaultError::Io(format!(
-            "daily note does not exist: {}",
-            path.display()
-        )));
-    }
-    let content = read_note(&path)?;
-    expect_line_text(&content, line, expect_text)?;
-    Ok((config, path, content))
-}
-
-/// Toggle the checkbox on the given 1-based line.
-pub fn toggle_todo(
-    vault: &Vault,
-    date: NaiveDate,
-    line: usize,
-    expect_text: Option<&str>,
-) -> Result<Snapshot, VaultError> {
-    let (_, path, content) = load_for_line(vault, date, line, expect_text)?;
-    let caps = checkbox_at(&content, line, true)?;
-    let mark = if caps[3].eq(" ") { "x" } else { " " };
-    let new_line = format!(
-        "{}{} [{}]{}{}",
-        &caps[1], &caps[2], mark, &caps[4], &caps[5]
-    );
-    let next = rewrite_line(&content, line, &new_line);
-    write_atomic_with_undo(vault, date, &path, &content, &next)?;
-    read_snapshot(vault, date)
-}
-
-pub fn edit_todo(
-    vault: &Vault,
-    date: NaiveDate,
-    line: usize,
-    expect_text: Option<&str>,
-    new_text: &str,
-) -> Result<Snapshot, VaultError> {
-    check_line(line)?;
-    let new_text = todo_text(new_text)?;
-    let (_, path, content) = load_for_line(vault, date, line, expect_text)?;
-    let caps = checkbox_at(&content, line, false)?;
-    let new_line = format!(
-        "{}{} [{}]{}{}",
-        &caps[1], &caps[2], &caps[3], &caps[4], new_text
-    );
-    let next = rewrite_line(&content, line, &new_line);
-    write_atomic_with_undo(vault, date, &path, &content, &next)?;
-    read_snapshot(vault, date)
-}
-
-/// The todo at `line`, followed by its nested children when asked.
-fn todo_subtree(
-    content: &str,
-    line: usize,
-    with_children: bool,
-) -> Result<Vec<TodoItem>, VaultError> {
-    let mut todos = parse_todos(content)
-        .into_iter()
-        .skip_while(|t| t.line != line);
-    let target = todos
-        .next()
-        .ok_or_else(|| VaultError::Io(format!("line {line} is not a todo")))?;
-    let parent_depth = target.depth;
-    let mut subtree = vec![target];
-    if with_children {
-        subtree.extend(todos.take_while(|t| t.depth > parent_depth));
-    }
-    Ok(subtree)
-}
-
-fn line_set(todos: &[TodoItem]) -> std::collections::HashSet<usize> {
-    todos.iter().map(|t| t.line).collect()
-}
-
-pub fn delete_todo(
-    vault: &Vault,
-    date: NaiveDate,
-    line: usize,
-    expect_text: Option<&str>,
-    with_children: bool,
-) -> Result<Snapshot, VaultError> {
-    let (_, path, content) = load_for_line(vault, date, line, expect_text)?;
-    let drop = line_set(&todo_subtree(&content, line, with_children)?);
-    let next = without_lines(&content, &drop);
-    write_atomic_with_undo(vault, date, &path, &content, &next)?;
-    read_snapshot(vault, date)
-}
-
-/// Move a todo (and nested children) to the next calendar day.
-///
-/// Creates that note from the daily-note template when missing, without
-/// rolling over the rest of the source day's open todos. A single `undo`
-/// restores both notes (a tomorrow note created by the defer is deleted
-/// again); if the source write fails after the destination append, the
-/// destination is rolled back so the item is never duplicated.
-///
-/// When `heading` names a markdown section in the destination note, the item
-/// is inserted there; otherwise the default placement applies.
-pub fn defer_todo(
-    vault: &Vault,
-    date: NaiveDate,
-    line: usize,
-    expect_text: Option<&str>,
-    with_children: bool,
-    heading: Option<&str>,
-) -> Result<Snapshot, VaultError> {
-    defer_todo_to(vault, date, line, expect_text, with_children, heading, None)
-}
-
-/// Same as [`defer_todo`] but records undo to an explicit file when given.
-/// Tests pass a per-test path so parallel threads never share the global
-/// undo file.
-pub fn defer_todo_to(
-    vault: &Vault,
-    date: NaiveDate,
-    line: usize,
-    expect_text: Option<&str>,
-    with_children: bool,
-    heading: Option<&str>,
-    undo_dest: Option<&Path>,
-) -> Result<Snapshot, VaultError> {
-    check_line(line)?;
-    let next_date = date
-        .checked_add_days(chrono::Days::new(1))
-        .ok_or_else(|| VaultError::Io("date overflow".into()))?;
-    let (config, path, content) = load_for_line(vault, date, line, expect_text)?;
-    let subtree = todo_subtree(&content, line, with_children)?;
-    let drop = line_set(&subtree);
-    let mut moving: Vec<(usize, bool, String)> = subtree
-        .into_iter()
-        .map(|t| (t.depth, t.checked, t.text))
-        .collect();
-    let base_depth = moving[0].0;
-    for item in &mut moving {
-        item.0 = item.0.saturating_sub(base_depth);
-    }
-
-    let dest_path = vault.resolved_note_path(&config, next_date)?;
-    if dest_path == path {
-        return Err(VaultError::Io("cannot defer onto the same note".into()));
-    }
-    let dest_existed = dest_path.exists();
-    let dest_before: Option<String> = if dest_existed {
-        Some(read_note(&dest_path)?)
-    } else {
-        None
-    };
-
-    // Record both `before` states before mutating anything, so one undo
-    // restores both notes. The destination write below is plain atomic
-    // (no second undo record to clobber this one) and the source write is
-    // too — both are covered here.
-    let record = |files: &[(&Path, Option<&str>)]| match undo_dest {
-        Some(dest) => crate::undo::record_before_multi_to(vault, date, files, dest),
-        None => crate::undo::record_before_multi(vault, date, files),
-    };
-    let discard_record = || match undo_dest {
-        Some(dest) => crate::undo::discard_at(dest),
-        None => crate::undo::discard(),
-    };
-    record(&[
-        (&path, Some(content.as_str())),
-        (&dest_path, dest_before.as_deref()),
-    ])?;
-
-    // Create the destination from the template when missing (no carry-over:
-    // deferring one todo must not pull the rest of today's list along).
-    if let Err(e) = create_note_if_missing(vault, &config, &dest_path, next_date) {
-        discard_record();
-        return Err(e);
-    }
-    let dest_content = read_note(&dest_path)?;
-    let dest_next = insert_todo_lines(
-        &dest_content,
-        &format_checkbox_lines(&moving),
-        infer_todo_style(vault, &config, next_date, &dest_content),
-        heading,
-    );
-    if let Err(e) = write_atomic(vault.root(), &dest_path, &dest_next) {
-        if !dest_existed {
-            let _ = fs::remove_file(&dest_path);
-        }
-        discard_record();
-        return Err(e);
-    }
-
-    let next = without_lines(&content, &drop);
-    if let Err(e) = write_atomic(vault.root(), &path, &next) {
-        // Roll the destination back so a failed defer never duplicates.
-        match dest_before {
-            Some(before) => {
-                let _ = write_atomic(vault.root(), &dest_path, &before);
-            }
-            None => {
-                let _ = fs::remove_file(&dest_path);
-            }
-        }
-        discard_record();
-        return Err(e);
-    }
-    read_snapshot(vault, date)
-}
-
-pub fn set_indent(
-    vault: &Vault,
-    date: NaiveDate,
-    line: usize,
-    expect_text: Option<&str>,
-    delta: i32,
-) -> Result<Snapshot, VaultError> {
-    check_line(line)?;
-    if delta == 0 {
-        return read_snapshot(vault, date);
-    }
-    let (_, path, content) = load_for_line(vault, date, line, expect_text)?;
-    let caps = checkbox_at(&content, line, false)?;
-    let mut level = indent_level(&caps[1]) as i32;
-    level = (level + delta).max(0);
-    let indent = "  ".repeat(level as usize);
-    let new_line = format!(
-        "{}{} [{}]{}{}",
-        indent, &caps[2], &caps[3], &caps[4], &caps[5]
-    );
-    let next = rewrite_line(&content, line, &new_line);
-    write_atomic_with_undo(vault, date, &path, &content, &next)?;
-    read_snapshot(vault, date)
-}
-
-/// Mon–Sun counts for the week containing `anchor`. When `heading` is set each
-/// day counts only the todos under a matching markdown heading — the same
-/// filter the day view uses, so the week strip cannot report work the panel
-/// says does not exist.
-pub fn week_summary_filtered(
-    vault: &Vault,
-    anchor: NaiveDate,
-    heading: Option<&str>,
-) -> Result<crate::status::WeekSummary, VaultError> {
-    use crate::status::{DaySummary, WeekSummary};
-    use chrono::Datelike;
-    let today = chrono::Local::now().date_naive();
-    let days_from_mon = anchor.weekday().num_days_from_monday();
-    let monday = anchor
-        .checked_sub_days(chrono::Days::new(days_from_mon as u64))
-        .unwrap_or(anchor);
-    let mut days = Vec::with_capacity(7);
-    for offset in 0..7u64 {
-        let d = monday
-            .checked_add_days(chrono::Days::new(offset))
-            .unwrap_or(monday);
-        let snap = read_snapshot_filtered(vault, d, heading)?;
-        days.push(DaySummary {
-            date: d.format("%Y-%m-%d").to_string(),
-            open_count: snap.open_count.unwrap_or(0),
-            done_count: snap.done_count.unwrap_or(0),
-            exists: snap.exists.unwrap_or(false),
-            is_today: d == today,
-        });
-    }
-    Ok(WeekSummary {
-        state: crate::status::State::Ok,
-        days: Some(days),
-        error_code: None,
-        error: None,
-    })
-}
-
-fn write_atomic_with_undo(
-    vault: &Vault,
-    date: NaiveDate,
-    path: &Path,
-    before: &str,
-    after: &str,
-) -> Result<(), VaultError> {
-    crate::undo::record_before(vault, date, path, before)?;
-    write_atomic(vault.root(), path, after)
-}
-
-fn infer_todo_style(
-    vault: &Vault,
-    config: &DailyNotesConfig,
-    date: NaiveDate,
-    current: &str,
-) -> TodoStyle {
-    let mut style = DEFAULT_TODO_STYLE;
-    let mut compact_known = false;
-    let mut heading_gap_known = false;
-    let earlier = (1..=TODO_STYLE_LOOKBACK_DAYS)
-        .map_while(|offset| date.checked_sub_days(chrono::Days::new(offset)))
-        .filter_map(|prev| note_body(vault, config, prev));
-    for body in std::iter::once(current.to_string()).chain(earlier) {
-        if apply_style_from_content(
-            &body,
-            &mut style,
-            &mut compact_known,
-            &mut heading_gap_known,
-        ) {
-            break;
-        }
-    }
-    style
-}
-
-fn note_body(vault: &Vault, config: &DailyNotesConfig, date: NaiveDate) -> Option<String> {
-    let path = vault.resolved_note_path(config, date).ok()?;
-    if !path.exists() {
-        return None;
-    }
-    fs::read_to_string(path).ok()
-}
-
-fn apply_style_from_content(
-    content: &str,
-    style: &mut TodoStyle,
-    compact_known: &mut bool,
-    heading_gap_known: &mut bool,
-) -> bool {
-    let lines: Vec<&str> = content.lines().collect();
-    let fenced = fence_mask(&lines);
-    let Some((start, end)) = first_todo_region(&lines, &fenced, 0, lines.len()) else {
-        return false;
-    };
-    if !*heading_gap_known {
-        style.blank_after_heading = start > 0 && lines[start - 1].trim().is_empty();
-        *heading_gap_known = true;
-    }
-    if !*compact_known && let Some(compact) = compact_between(&lines, &fenced, start, end) {
-        style.compact = compact;
-        *compact_known = true;
-    }
-    *compact_known && *heading_gap_known
-}
-
-fn is_title_heading(line: &str) -> bool {
-    // Any heading level counts as the date/title heading when it is the
-    // note's first content line (e.g. `## 2026-08-20` in daily-notes
-    // templates). The caller only checks the first line after frontmatter
-    // and blank lines, so H1-only matching would insert above `##` titles.
-    let t = line.trim();
-    let hashes = t.chars().take_while(|c| *c == '#').count();
-    (1..=6).contains(&hashes) && t[hashes..].starts_with([' ', '\t'])
-}
-
-fn skip_frontmatter(lines: &[&str]) -> usize {
-    if lines.first().is_none_or(|l| l.trim() != "---") {
-        return 0;
-    }
-    for (idx, line) in lines.iter().enumerate().skip(1) {
-        if line.trim() == "---" {
-            return idx + 1;
-        }
-    }
-    0
-}
-
-/// First checkbox run in `[from, to)`, including single blank lines between
-/// items. Stops at headings, paragraphs, or other non-todo content.
-fn first_todo_region(
-    lines: &[&str],
-    fenced: &[bool],
-    from: usize,
-    to: usize,
-) -> Option<(usize, usize)> {
-    let start = (from..to).find(|&i| !fenced[i] && CHECKBOX_RE.is_match(lines[i]))?;
-    let mut last = start;
-    let mut i = start + 1;
-    while i < to {
-        if fenced[i] {
-            break;
-        }
-        if CHECKBOX_RE.is_match(lines[i]) {
-            last = i;
-            i += 1;
-            continue;
-        }
-        if lines[i].trim().is_empty() {
-            i += 1;
-            continue;
-        }
-        break;
-    }
-    Some((start, last + 1))
-}
-
-/// `true` when at least one adjacent todo pair has no blank line between them.
-/// `None` when the range has fewer than two checkboxes.
-fn compact_between(lines: &[&str], fenced: &[bool], start: usize, end: usize) -> Option<bool> {
-    let todos: Vec<usize> = (start..end)
-        .filter(|&i| !fenced[i] && CHECKBOX_RE.is_match(lines[i]))
-        .collect();
-    (todos.len() >= 2).then(|| {
-        todos
-            .windows(2)
-            .any(|w| !(w[0] + 1..w[1]).any(|j| lines[j].trim().is_empty()))
-    })
-}
-
-fn insert_items(out: &mut Vec<String>, at: usize, items: &[String], compact: bool) -> usize {
-    let mut pos = at;
-    if !compact && pos > 0 && !out[pos - 1].trim().is_empty() {
-        out.insert(pos, String::new());
-        pos += 1;
-    }
-    for (offset, item) in items.iter().enumerate() {
-        if !compact && offset > 0 {
-            out.insert(pos, String::new());
-            pos += 1;
-        }
-        out.insert(pos, item.clone());
-        pos += 1;
-    }
-    pos
-}
-
-fn ensure_blank_before_following(out: &mut Vec<String>, after: usize) {
-    if after < out.len() && !out[after].trim().is_empty() {
-        out.insert(after, String::new());
-    }
-}
-
-fn insert_todo_lines(
-    content: &str,
-    items: &[String],
-    style: TodoStyle,
-    heading: Option<&str>,
-) -> String {
-    let lines: Vec<&str> = content.lines().collect();
-    let fenced = fence_mask(&lines);
-    let mut out: Vec<String> = lines.iter().map(|s| (*s).to_string()).collect();
-
-    // A configured heading wins when it names an existing section. A blank
-    // or missing heading falls through to the default placement below, so
-    // existing notes keep their behavior.
-    let custom = heading
-        .map(|h| h.trim().to_lowercase())
-        .filter(|h| !h.is_empty())
-        .and_then(|want| find_section(&lines, &fenced, |l| heading_is(l, &want)));
-    if let Some((sec_start, sec_end)) =
-        custom.or_else(|| find_section(&lines, &fenced, |l| TASKS_HEADING_RE.is_match(l)))
-    {
-        let compact = first_todo_region(&lines, &fenced, sec_start, sec_end)
-            .and_then(|(start, end)| compact_between(&lines, &fenced, start, end))
-            .unwrap_or(style.compact);
-        let (at, needs_boundary_blank) = tasks_section_insert_at(&lines, sec_start, sec_end);
-        let after = insert_items(&mut out, at, items, compact);
-        if needs_boundary_blank {
-            ensure_blank_before_following(&mut out, after);
-        }
-        return finish_body(out);
-    }
-
-    if let Some((start, end)) = first_todo_region(&lines, &fenced, 0, lines.len()) {
-        let compact = compact_between(&lines, &fenced, start, end).unwrap_or(style.compact);
-        let after = insert_items(&mut out, end, items, compact);
-        ensure_blank_before_following(&mut out, after);
-        return finish_body(out);
-    }
-
-    let mut at = skip_frontmatter(&lines);
-    while at < lines.len() && lines[at].trim().is_empty() {
-        at += 1;
-    }
-    if at < lines.len() && is_title_heading(lines[at]) {
-        at += 1;
-    }
-    let after_title = at;
-    if style.blank_after_heading {
-        if after_title < lines.len() && lines[after_title].trim().is_empty() {
-            at = after_title + 1;
-        } else if after_title > 0 {
-            out.insert(after_title, String::new());
-            at = after_title + 1;
-        }
-    } else {
-        at = after_title;
-    }
-    let after = insert_items(&mut out, at, items, style.compact);
-    ensure_blank_before_following(&mut out, after);
-    finish_body(out)
-}
-
-/// Whether `line` is a heading whose trimmed title equals `want_l`,
-/// case-insensitively, at any `#` level.
-fn heading_is(line: &str, want_l: &str) -> bool {
-    ANY_HEADING_RE
-        .captures(line)
-        .is_some_and(|caps| caps[2].trim().to_lowercase() == want_l)
-}
-
-/// Bounds of the first section whose heading satisfies `matches`. A
-/// heading-like line inside a fenced code block never starts or ends the
-/// section.
-fn find_section(
-    lines: &[&str],
-    fenced: &[bool],
-    matches: impl Fn(&str) -> bool,
-) -> Option<(usize, usize)> {
-    let idx = (0..lines.len()).find(|&i| !fenced[i] && matches(lines[i]))?;
-    section_range_from(lines, fenced, idx)
-}
-
-/// Section content range starting after the heading at `idx`: until the next
-/// same-or-higher heading, ignoring heading-like lines inside fenced code
-/// blocks.
-fn section_range_from(lines: &[&str], fenced: &[bool], idx: usize) -> Option<(usize, usize)> {
-    let level = ANY_HEADING_RE.captures(lines[idx])?[1].len();
-    let section_start = idx + 1;
-    let section_end = (section_start..lines.len())
-        .find(|&i| {
-            !fenced[i]
-                && ANY_HEADING_RE
-                    .captures(lines[i])
-                    .is_some_and(|next| next[1].len() <= level)
-        })
-        .unwrap_or(lines.len());
-    Some((section_start, section_end))
-}
-
-fn tasks_section_insert_at(
-    lines: &[&str],
-    section_start: usize,
-    section_end: usize,
-) -> (usize, bool) {
-    let mut at = section_end;
-    while at > section_start && lines[at - 1].trim().is_empty() {
-        at -= 1;
-    }
-    let mut needs_boundary_blank = false;
-    if at == section_start && section_start < section_end && lines[section_start].trim().is_empty()
-    {
-        at += 1;
-        if at == section_end {
-            needs_boundary_blank = true;
-        }
-    }
-    (at, needs_boundary_blank)
-}
-
-/// Re-join a body's lines, preserving the file's trailing-newline byte: a body
-/// that ended with a blank line keeps it.
-fn join_body(content: &str, lines: &[String]) -> String {
-    let mut next = lines.join("\n");
-    if content.ends_with('\n') && !next.is_empty() {
-        next.push('\n');
-    }
-    next
-}
-
-/// Rewrite one 1-based line, leaving every other byte as it was.
-fn rewrite_line(content: &str, line: usize, new_line: &str) -> String {
-    let mut lines: Vec<String> = content.lines().map(|s| s.to_string()).collect();
-    lines[line - 1] = new_line.to_string();
-    join_body(content, &lines)
-}
-
-/// Drop the given 1-based lines, leaving every other byte as it was.
-fn without_lines(content: &str, drop: &std::collections::HashSet<usize>) -> String {
-    let lines: Vec<String> = content
-        .lines()
-        .enumerate()
-        .filter(|(i, _)| !drop.contains(&(i + 1)))
-        .map(|(_, line)| line.to_string())
-        .collect();
-    join_body(content, &lines)
-}
-
-fn finish_body(out: Vec<String>) -> String {
-    let mut body = out.join("\n");
-    if !body.ends_with('\n') {
-        body.push('\n');
-    }
-    body
-}
-
-/// Capture the checkbox on a 1-based line. Lines inside a fenced code block
-/// are rejected: the read path ignores them, so a mutation must not rewrite
-/// them either.
-fn checkbox_at(
-    content: &str,
-    line: usize,
-    report_len: bool,
-) -> Result<regex::Captures<'_>, VaultError> {
-    let lines: Vec<&str> = content.lines().collect();
-    let Some(current) = lines.get(line - 1) else {
-        return Err(VaultError::Io(if report_len {
-            format!("line {line} is past end of file ({} lines)", lines.len())
-        } else {
-            format!("line {line} is past end of file")
-        }));
-    };
-    if fence_mask(&lines)[line - 1] {
-        return Err(VaultError::Io(format!(
-            "line {line} is inside a fenced code block"
-        )));
-    }
-    CHECKBOX_RE
-        .captures(current)
-        .ok_or_else(|| VaultError::Io(format!("line {line} is not a checkbox todo")))
-}
-
-/// Create `dir` and any missing parents after verifying its existing
-/// ancestors stay inside the vault.
-///
-/// The nearest existing ancestor is canonicalized first, so a symlinked
-/// daily-notes folder with a nested date format cannot cause directory
-/// creation outside the vault: only plain, not-yet-existing directories are
-/// created on top of the verified location.
-fn create_dir_all_in_vault(vault_root: &Path, dir: &Path) -> Result<(), VaultError> {
-    let root = vault_root.canonicalize().map_err(|e| {
-        VaultError::Io(format!(
-            "failed to resolve vault root {}: {e}",
-            vault_root.display()
-        ))
-    })?;
-    let anchor = dir
-        .ancestors()
-        .find(|a| a.exists())
-        .ok_or_else(|| VaultError::Io(format!("no existing parent of {}", dir.display())))?;
-    let real_anchor = anchor
-        .canonicalize()
-        .map_err(|e| VaultError::Io(format!("failed to resolve {}: {e}", anchor.display())))?;
-    if !real_anchor.starts_with(&root) {
-        return Err(VaultError::Io(format!(
-            "refusing to create directories outside the vault: {} resolves to {}",
-            anchor.display(),
-            real_anchor.display()
-        )));
-    }
-    fs::create_dir_all(dir)
-        .map_err(|e| VaultError::Io(format!("failed to create {}: {e}", dir.display())))
-}
-
-/// Resolve the note's real location and verify it stays inside the vault.
-///
-/// The parent directory is canonicalized so a symlinked daily-notes folder is
-/// followed to its real location; anything outside the (canonicalized) vault
-/// root is refused. An existing note may itself be a symlink — if its target
-/// lies inside the vault it is written through, otherwise the write is
-/// refused.
-fn resolve_note_target(vault_root: &Path, path: &Path) -> Result<PathBuf, VaultError> {
-    let root = vault_root.canonicalize().map_err(|e| {
-        VaultError::Io(format!(
-            "failed to resolve vault root {}: {e}",
-            vault_root.display()
-        ))
-    })?;
-    let parent = path
-        .parent()
-        .ok_or_else(|| VaultError::Io(format!("note path has no parent: {}", path.display())))?;
-    let real_parent = parent
-        .canonicalize()
-        .map_err(|e| VaultError::Io(format!("failed to resolve {}: {e}", parent.display())))?;
-    if !real_parent.starts_with(&root) {
-        return Err(VaultError::Io(format!(
-            "refusing to write outside the vault: {} resolves to {}",
-            parent.display(),
-            real_parent.display()
-        )));
-    }
-    let name = path
-        .file_name()
-        .ok_or_else(|| VaultError::Io(format!("note path has no file name: {}", path.display())))?;
-    let resolved = real_parent.join(name);
-    // A missing note is created at the already-verified parent; a note that
-    // resolves through symlinks must end up inside the vault.
-    match fs::canonicalize(&resolved) {
-        Ok(real) if real.starts_with(&root) => Ok(real),
-        Ok(real) => Err(VaultError::Io(format!(
-            "refusing to write outside the vault: {} resolves to {}",
-            path.display(),
-            real.display()
-        ))),
-        Err(_) => Ok(resolved),
-    }
-}
-
-/// Unpredictable sibling of `target`: same directory so the final rename
-/// stays atomic, random suffix so a pre-created path cannot collide.
-fn temp_path_for(target: &Path) -> PathBuf {
-    let nonce = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let mut name = target
-        .file_name()
-        .map(|n| n.to_os_string())
-        .unwrap_or_default();
-    name.push(format!(
-        ".tmp-obsidian-daily-qs-{}-{nonce}",
-        std::process::id()
-    ));
-    target.with_file_name(name)
-}
-
-/// Mode for the sibling temp file used by [`write_atomic`].
-///
-/// Must match an existing note (so a 0600 vault file is never briefly
-/// recreated world-readable under umask 022) and default to owner-only for
-/// new notes. Applied at `open` time — before any content is written.
-fn atomic_temp_mode(target: &Path) -> u32 {
-    use std::os::unix::fs::PermissionsExt;
-    fs::metadata(target)
-        .map(|m| m.permissions().mode() & 0o777)
-        .unwrap_or(0o600)
-}
-
-pub(crate) fn write_atomic(
-    vault_root: &Path,
-    path: &Path,
-    content: &str,
-) -> Result<(), VaultError> {
-    let target = resolve_note_target(vault_root, path)?;
-    let tmp = temp_path_for(&target);
-    let write_result = (|| {
-        // `create_new` is O_CREAT|O_EXCL: it fails if anything — including a
-        // symlink — already sits at the temp path, so a pre-created link
-        // cannot redirect this write. The parent was canonicalized above, so
-        // the temp file cannot escape through a symlinked directory either.
-        //
-        // On Unix, set the create mode before writing so vault content is
-        // never briefly readable under a looser umask default (#7777).
-        use std::os::unix::fs::OpenOptionsExt;
-        let mut file = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(atomic_temp_mode(&target))
-            .open(&tmp)
-            .map_err(|e| VaultError::Io(format!("failed to create {}: {e}", tmp.display())))?;
-        file.write_all(content.as_bytes())
-            .map_err(|e| VaultError::Io(format!("failed to write {}: {e}", tmp.display())))?;
-        file.sync_all()
-            .map_err(|e| VaultError::Io(format!("failed to sync {}: {e}", tmp.display())))?;
-        Ok(())
-    })();
-    if let Err(err) = write_result {
-        // Never leave an orphaned temp file behind in the vault.
-        let _ = fs::remove_file(&tmp);
-        return Err(err);
-    }
-    // Re-apply the existing note's permissions after create (umask can clear
-    // bits from OpenOptions::mode). New notes keep the owner-only create mode.
-    if let Ok(meta) = fs::metadata(&target) {
-        let _ = fs::set_permissions(&tmp, meta.permissions());
-    }
-    fs::rename(&tmp, &target).map_err(|e| {
-        let _ = fs::remove_file(&tmp);
-        VaultError::Io(format!("failed to replace {}: {e}", target.display()))
-    })?;
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::note::parse_todos;
     use crate::test_util::{TestVault, day};
     use std::os::unix::fs::{PermissionsExt, symlink};
+    use std::path::PathBuf;
 
     const TODAY: &str = "Daily/2026-08-20.md";
     const YESTERDAY: &str = "Daily/2026-08-19.md";
@@ -1744,7 +839,7 @@ mod tests {
         // A fence inside the section must not become part of the todo run, and
         // a heading-looking line inside it must not end the section.
         let content = "# Day\n\n## Tasks\n\n```\n# Not a heading\n- [ ] fenced\n```\n\n- [ ] real\n\n# Later\n\n- [ ] outside\n";
-        let filtered = filter_todos_by_heading(content, parse_todos(content), Some("Tasks"));
+        let filtered = NoteDoc::parse(content).filtered_todos(Some("Tasks"));
         let texts: Vec<&str> = filtered.iter().map(|t| t.text.as_str()).collect();
         assert_eq!(texts, vec!["real"], "got {texts:?}");
     }
@@ -2002,9 +1097,8 @@ mod tests {
     #[test]
     fn ensure_note_is_noop_when_present() {
         let (vault, date) = vault_with("keep\n");
-        let note = vault.root.join(TODAY);
-        let config = vault.daily_notes_config().unwrap();
-        assert!(!ensure_note(&vault, &config, &note, date, None).unwrap());
+        let session = NoteSession::open(&vault, date).unwrap();
+        assert!(!ensure_note(&session, None, &UndoStore::from_env()).unwrap());
         assert_eq!(vault.read(TODAY), "keep\n");
     }
 
@@ -2173,11 +1267,11 @@ mod tests {
         let (vault, _date) = vault_with("- [ ] open\n");
         let note = vault.root.join(TODAY);
         fs::set_permissions(&note, fs::Permissions::from_mode(0o600)).unwrap();
-        assert_eq!(atomic_temp_mode(&note), 0o600);
+        assert_eq!(crate::vault_io::atomic_temp_mode(&note), 0o600);
         fs::set_permissions(&note, fs::Permissions::from_mode(0o640)).unwrap();
-        assert_eq!(atomic_temp_mode(&note), 0o640);
+        assert_eq!(crate::vault_io::atomic_temp_mode(&note), 0o640);
         let missing = vault.root().join("Daily/does-not-exist-yet.md");
-        assert_eq!(atomic_temp_mode(&missing), 0o600);
+        assert_eq!(crate::vault_io::atomic_temp_mode(&missing), 0o600);
     }
 
     #[test]
