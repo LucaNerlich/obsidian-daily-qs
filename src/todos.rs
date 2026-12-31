@@ -130,6 +130,7 @@ pub fn toggle_todo(
     line: usize,
     expect_text: Option<&str>,
 ) -> Result<Snapshot, VaultError> {
+    check_line(line)?;
     let session = NoteSession::open(vault, date)?;
     session.edit_line(&UndoStore::from_env(), line, expect_text, LineEdit::Toggle)
 }
@@ -161,6 +162,7 @@ pub fn delete_todo(
     expect_text: Option<&str>,
     with_children: bool,
 ) -> Result<Snapshot, VaultError> {
+    check_line(line)?;
     let session = NoteSession::open(vault, date)?;
     session.edit_line(
         &UndoStore::from_env(),

@@ -54,6 +54,7 @@ Panel {
 
   function applyPanel(event) {
     root.viewState = Model.panelReduce(root.viewState, event)
+    return root.viewState
   }
 
   function clearSearch() {
@@ -201,12 +202,12 @@ Panel {
 
   onTodosChanged: {
     var pendingBefore = root.pendingAppendCount
-    root.applyPanel({
+    var next = root.applyPanel({
       type: "todosChanged",
       count: root.shownTodos.length,
       sortOrder: root.sortOrder
     })
-    if (pendingBefore > 0 && root.pendingAppendCount < pendingBefore) {
+    if (pendingBefore > 0 && next.pendingAppendCount < pendingBefore) {
       Qt.callLater(function() {
         if (root.sortOrder === "newest") {
           if (panelFlick) panelFlick.contentY = 0
